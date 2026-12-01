@@ -1,0 +1,279 @@
+// ============================================================================
+// Module: gqa_attention
+// Description:
+//   Single-token autoregressive Grouped-Query Attention (GQA) engine.
+//   Architecture: 4 Query heads, 2 KV heads (2:1 GQA sharing), head_dim = 32,
+//   max_seq_len = 256. Interfaces directly with `gqa_kv_cache`.
+//
+//   Execution per Query Head (h = 0..3, kv_h = h[1]):
+//     1. Score Sweep (t = 0..cur_pos):
+//        score[t] = (sum_{d=0..31} Q[h,d] * K[t,kv_h,d]) * (181 / 1024)
+//        Tracks max_score for numerically stable Softmax.
+//     2. Fixed-Point Softmax Sweep (t = 0..cur_pos):
+//        attn_w[t] = exp_lut[clamp(max_score - score[t], 0, 255)]
+//        Accumulates sum_exp across sequence length.
+//     3. Value Weighted Sum (d = 0..31, t = 0..cur_pos):
+//        out[h,d] = clamp((sum_t attn_w[t] * V[t,kv_h,d]) / sum_exp, -127, 127)
+// ============================================================================
+
+`timescale 1ns / 1ps
+
+module gqa_attention #(
+    parameter int N_LAYERS    = 4,
+    parameter int MAX_SEQ_LEN = 256,
+    parameter int N_Q_HEADS   = 4,
+    parameter int N_KV_HEADS  = 2,
+    parameter int HEAD_DIM    = 32,
+    parameter int DATA_WIDTH  = 8
+) (
+    input  logic                            clk,
+    input  logic                            rst_n,
+
+    // Control
+    input  logic                            start,
+    input  logic [$clog2(N_LAYERS)-1:0]     layer_idx,
+    input  logic [$clog2(MAX_SEQ_LEN)-1:0]  cur_pos,
+    output logic                            done,
+
+    // Query Vector Read Port (128 INT8 elements: 4 heads x 32 dims)
+    output logic [6:0]                      q_rd_addr,
+    input  logic signed [DATA_WIDTH-1:0]    q_rd_data,
+
+    // KV Cache Read Interface (connected to gqa_kv_cache)
+    output logic                            kv_re,
+    output logic [$clog2(N_LAYERS)-1:0]     kv_rd_layer,
+    output logic [$clog2(MAX_SEQ_LEN)-1:0]  kv_rd_pos,
+    output logic [$clog2(N_KV_HEADS)-1:0]   kv_rd_head,
+    output logic [$clog2(HEAD_DIM)-1:0]     kv_rd_dim,
+    input  logic signed [DATA_WIDTH-1:0]    kv_rd_k_data,
+    input  logic signed [DATA_WIDTH-1:0]    kv_rd_v_data,
+
+    // Attention Output Write Port (128 INT8 elements)
+    output logic                            out_we,
+    output logic [6:0]                      out_wr_addr,
+    output logic signed [DATA_WIDTH-1:0]    out_wr_data
+);
+
+    typedef enum logic [2:0] {
+        ST_IDLE,
+        ST_QK_READ,
+        ST_QK_ACC,
+        ST_SOFTMAX,
+        ST_VAL_READ,
+        ST_VAL_ACC,
+        ST_DONE
+    } state_t;
+
+    state_t state;
+
+    logic [1:0]  head_idx;       // 0..3
+    logic [7:0]  pos_idx;        // 0..cur_pos
+    logic [4:0]  dim_idx;        // 0..31
+
+    // Per-head score & softmax weight scratchpads (256 entries)
+    logic signed [15:0] score_buf [0:MAX_SEQ_LEN-1];
+    logic        [7:0]  attn_w    [0:MAX_SEQ_LEN-1];
+
+    logic signed [23:0] dot_acc;
+    logic signed [15:0] max_score;
+    logic        [19:0] sum_exp;
+    logic signed [27:0] val_acc;
+
+    // ------------------------------------------------------------------------
+    // Fixed-Point exp(-diff / 16) * 255 Piecewise-Linear Approximation
+    // ------------------------------------------------------------------------
+    function automatic logic [7:0] exp_neg_approx(input logic [7:0] diff);
+        if (diff >= 8'd96) begin
+            exp_neg_approx = 8'd0;
+        end else if (diff < 8'd16) begin
+            // ~255 -> 94 over [0..15]
+            exp_neg_approx = 8'd255 - (diff * 8'd10);
+        end else if (diff < 8'd32) begin
+            // ~95 -> 35 over [16..31]
+            exp_neg_approx = 8'd95 - ((diff - 8'd16) * 8'd4);
+        end else if (diff < 8'd64) begin
+            // ~31 -> 4 over [32..63]
+            exp_neg_approx = 8'd31 - ((diff - 8'd32) >> 1);
+        end else begin
+            exp_neg_approx = 8'd3;
+        end
+    endfunction
+
+    // Leading-one shift approximation for dividing val_acc by sum_exp
+    logic [4:0] sum_exp_msb;
+    always_comb begin
+        sum_exp_msb = 5'd0;
+        for (int b = 0; b < 20; b++) begin
+            if (sum_exp[b]) begin
+                sum_exp_msb = 5'(b);
+            end
+        end
+    end
+
+    assign kv_rd_layer = layer_idx;
+    assign kv_rd_head  = head_idx[1]; // GQA 2:1 sharing (Q0,Q1 -> KV0; Q2,Q3 -> KV1)
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state       <= ST_IDLE;
+            head_idx    <= '0;
+            pos_idx     <= '0;
+            dim_idx     <= '0;
+            dot_acc     <= '0;
+            max_score   <= -16'sd32768;
+            sum_exp     <= '0;
+            val_acc     <= '0;
+            kv_re       <= 1'b0;
+            kv_rd_pos   <= '0;
+            kv_rd_dim   <= '0;
+            q_rd_addr   <= '0;
+            out_we      <= 1'b0;
+            out_wr_addr <= '0;
+            out_wr_data <= '0;
+            done        <= 1'b0;
+        end else begin
+            kv_re  <= 1'b0;
+            out_we <= 1'b0;
+            done   <= 1'b0;
+
+            case (state)
+                ST_IDLE: begin
+                    if (start) begin
+                        head_idx  <= 2'd0;
+                        pos_idx   <= 8'd0;
+                        dim_idx   <= 5'd0;
+                        dot_acc   <= '0;
+                        max_score <= -16'sd32768;
+                        state     <= ST_QK_READ;
+                    end
+                end
+
+                // Issue BRAM read for Q[head, dim] and K[pos, kv_head, dim]
+                ST_QK_READ: begin
+                    q_rd_addr <= {head_idx, dim_idx};
+                    kv_re     <= 1'b1;
+                    kv_rd_pos <= pos_idx;
+                    kv_rd_dim <= dim_idx;
+                    state     <= ST_QK_ACC;
+                end
+
+                // Accumulate Q * K (1-cycle BRAM latency)
+                ST_QK_ACC: begin
+                    logic signed [23:0] next_dot;
+                    next_dot = dot_acc + (24'(q_rd_data) * 24'(kv_rd_k_data));
+
+                    if (dim_idx == 5'd31) begin
+                        // Scale by 1/sqrt(32) ~= 181 / 1024
+                        logic signed [31:0] scaled_full;
+                        logic signed [15:0] scaled_score;
+                        scaled_full  = (32'(next_dot) * 32'sd181) >>> 10;
+                        scaled_score = scaled_full[15:0];
+
+                        score_buf[pos_idx] <= scaled_score;
+                        if (pos_idx == 8'd0 || scaled_score > max_score) begin
+                            max_score <= scaled_score;
+                        end
+
+                        dot_acc <= '0;
+                        dim_idx <= 5'd0;
+
+                        if (pos_idx == cur_pos) begin
+                            pos_idx <= 8'd0;
+                            sum_exp <= '0;
+                            state   <= ST_SOFTMAX;
+                        end else begin
+                            pos_idx <= pos_idx + 1'b1;
+                            state   <= ST_QK_READ;
+                        end
+                    end else begin
+                        dot_acc <= next_dot;
+                        dim_idx <= dim_idx + 1'b1;
+                        state   <= ST_QK_READ;
+                    end
+                end
+
+                // Fixed-point Softmax weight calculation
+                ST_SOFTMAX: begin
+                    logic signed [15:0] diff_s;
+                    logic [7:0]         diff_clamped;
+                    logic [7:0]         w_e;
+
+                    diff_s       = max_score - score_buf[pos_idx];
+                    diff_clamped = (diff_s > 16'sd255) ? 8'd255 :
+                                   (diff_s < 16'sd0)   ? 8'd0   : diff_s[7:0];
+                    w_e          = exp_neg_approx(diff_clamped);
+
+                    attn_w[pos_idx] <= w_e;
+                    sum_exp         <= sum_exp + {12'd0, w_e};
+
+                    if (pos_idx == cur_pos) begin
+                        pos_idx <= 8'd0;
+                        dim_idx <= 5'd0;
+                        val_acc <= '0;
+                        state   <= ST_VAL_READ;
+                    end else begin
+                        pos_idx <= pos_idx + 1'b1;
+                    end
+                end
+
+                // Issue BRAM read for V[pos, kv_head, dim]
+                ST_VAL_READ: begin
+                    kv_re     <= 1'b1;
+                    kv_rd_pos <= pos_idx;
+                    kv_rd_dim <= dim_idx;
+                    state     <= ST_VAL_ACC;
+                end
+
+                // Accumulate weighted V sum and normalize by sum_exp
+                ST_VAL_ACC: begin
+                    logic signed [27:0] next_val;
+                    next_val = val_acc + ($signed({20'd0, attn_w[pos_idx]}) * 28'(kv_rd_v_data));
+
+                    if (pos_idx == cur_pos) begin
+                        logic signed [27:0] norm_v;
+                        norm_v = next_val >>> sum_exp_msb;
+
+                        out_we      <= 1'b1;
+                        out_wr_addr <= {head_idx, dim_idx};
+                        if (norm_v > 28'sd127) begin
+                            out_wr_data <= 8'sd127;
+                        end else if (norm_v < -28'sd127) begin
+                            out_wr_data <= -8'sd127;
+                        end else begin
+                            out_wr_data <= norm_v[DATA_WIDTH-1:0];
+                        end
+
+                        val_acc <= '0;
+                        pos_idx <= 8'd0;
+
+                        if (dim_idx == 5'd31) begin
+                            dim_idx <= 5'd0;
+                            if (head_idx == 2'd3) begin
+                                state <= ST_DONE;
+                            end else begin
+                                head_idx  <= head_idx + 1'b1;
+                                max_score <= -16'sd32768;
+                                state     <= ST_QK_READ;
+                            end
+                        end else begin
+                            dim_idx <= dim_idx + 1'b1;
+                            state   <= ST_VAL_READ;
+                        end
+                    end else begin
+                        val_acc <= next_val;
+                        pos_idx <= pos_idx + 1'b1;
+                        state   <= ST_VAL_READ;
+                    end
+                end
+
+                ST_DONE: begin
+                    done  <= 1'b1;
+                    state <= ST_IDLE;
+                end
+
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+
+endmodule

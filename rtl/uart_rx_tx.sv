@@ -47,8 +47,8 @@ module uart_rx_tx #(
     end
 
     typedef enum logic [1:0] {RX_IDLE, RX_START, RX_DATA, RX_STOP} rx_state_t;
-    rx_state_t rx_state;
-    int        rx_clk_cnt;
+    rx_state_t  rx_state;
+    int         rx_clk_cnt;
     logic [2:0] rx_bit_idx;
     logic [7:0] rx_shift;
 
@@ -130,7 +130,7 @@ module uart_rx_tx #(
             tx_clk_cnt <= 0;
             tx_bit_idx <= '0;
             tx_shift   <= '0;
-            tx_        <= 1'b1;
+            tx         <= 1'b1;
         end else begin
             case (tx_state)
                 TX_IDLE: begin
