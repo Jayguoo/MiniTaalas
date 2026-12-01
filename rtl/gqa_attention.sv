@@ -7,13 +7,15 @@
 //
 //   Execution per Query Head (h = 0..3, kv_h = h[1]):
 //     1. Score Sweep (t = 0..cur_pos):
-//        score[t] = (sum_{d=0..31} Q[h,d] * K[t,kv_h,d]) * (181 / 1024)
+//        score[t] = clamp((sum_{d=0..31} Q[h,d] * K[t,kv_h,d]) * (181 / 16384), INT16)
 //        Tracks max_score for numerically stable Softmax.
 //     2. Fixed-Point Softmax Sweep (t = 0..cur_pos):
-//        attn_w[t] = exp_lut[clamp(max_score - score[t], 0, 255)]
+//        attn_w[t] = exp_neg_approx(clamp(max_score - score[t], 0, 255))
 //        Accumulates sum_exp across sequence length.
-//     3. Value Weighted Sum (d = 0..31, t = 0..cur_pos):
-//        out[h,d] = clamp((sum_t attn_w[t] * V[t,kv_h,d]) / sum_exp, -127, 127)
+//     3. Exact Reciprocal (17-cycle restoring divider):
+//        sum_exp_inv = floor(65536 / sum_exp) in Q0.16.
+//     4. Value Weighted Sum (d = 0..31, t = 0..cur_pos):
+//        out[h,d] = clamp((sum_t attn_w[t] * V[t,kv_h,d]) * sum_exp_inv >> 16, -127, 127)
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -54,12 +56,15 @@ module gqa_attention #(
     output logic signed [DATA_WIDTH-1:0]    out_wr_data
 );
 
+    localparam logic [1:0] MAX_Q_HEAD = 2'(N_Q_HEADS - 1);
+
     typedef enum logic [3:0] {
         ST_IDLE,
         ST_QK_READ,
         ST_QK_WAIT,
         ST_QK_ACC,
         ST_SOFTMAX,
+        ST_DIV_SUM,
         ST_VAL_READ,
         ST_VAL_WAIT,
         ST_VAL_ACC,
@@ -81,6 +86,12 @@ module gqa_attention #(
     logic        [19:0] sum_exp;
     logic signed [27:0] val_acc;
 
+    // 17-cycle restoring divider for exact Q0.16 reciprocal: 65536 / sum_exp
+    logic [20:0] div_rem;
+    logic [16:0] div_quot;
+    logic [4:0]  div_cnt;
+    logic [15:0] sum_exp_inv;
+
     // ------------------------------------------------------------------------
     // Fixed-Point exp(-diff / 16) * 255 Piecewise-Linear Approximation
     // ------------------------------------------------------------------------
@@ -88,29 +99,18 @@ module gqa_attention #(
         if (diff >= 8'd96) begin
             exp_neg_approx = 8'd0;
         end else if (diff < 8'd16) begin
-            // ~255 -> 94 over [0..15]
+            // ~255 -> 95 over [0..15]
             exp_neg_approx = 8'd255 - (diff * 8'd10);
         end else if (diff < 8'd32) begin
             // ~95 -> 35 over [16..31]
             exp_neg_approx = 8'd95 - ((diff - 8'd16) * 8'd4);
         end else if (diff < 8'd64) begin
-            // ~31 -> 4 over [32..63]
+            // ~31 -> 16 over [32..63]
             exp_neg_approx = 8'd31 - ((diff - 8'd32) >> 1);
         end else begin
             exp_neg_approx = 8'd3;
         end
     endfunction
-
-    // Leading-one shift approximation for dividing val_acc by sum_exp
-    logic [4:0] sum_exp_msb;
-    always_comb begin
-        sum_exp_msb = 5'd0;
-        for (int b = 0; b < 20; b++) begin
-            if (sum_exp[b]) begin
-                sum_exp_msb = 5'(b);
-            end
-        end
-    end
 
     assign kv_rd_layer = layer_idx;
     assign kv_rd_head  = head_idx[1]; // GQA 2:1 sharing (Q0,Q1 -> KV0; Q2,Q3 -> KV1)
@@ -125,6 +125,10 @@ module gqa_attention #(
             max_score   <= -16'sd32768;
             sum_exp     <= '0;
             val_acc     <= '0;
+            div_rem     <= '0;
+            div_quot    <= '0;
+            div_cnt     <= '0;
+            sum_exp_inv <= 16'd256;
             kv_re       <= 1'b0;
             kv_rd_pos   <= '0;
             kv_rd_dim   <= '0;
@@ -170,11 +174,18 @@ module gqa_attention #(
                     next_dot = dot_acc + (24'(q_rd_data) * 24'(kv_rd_k_data));
 
                     if (dim_idx == 5'd31) begin
-                        // Scale by 1/sqrt(32) ~= 181 / 1024
+                        // Scale INT8*INT8 dot product by (1/sqrt(32)) / 16 ~= 181 / 16384
+                        // Prevents INT16 wrap-around and matches exp(-diff/16) dynamic range
                         logic signed [31:0] scaled_full;
                         logic signed [15:0] scaled_score;
-                        scaled_full  = (32'(next_dot) * 32'sd181) >>> 10;
-                        scaled_score = scaled_full[15:0];
+                        scaled_full = (32'(next_dot) * 32'sd181) >>> 14;
+                        if (scaled_full > 32'sd32767) begin
+                            scaled_score = 16'sd32767;
+                        end else if (scaled_full < -32'sd32768) begin
+                            scaled_score = -16'sd32768;
+                        end else begin
+                            scaled_score = scaled_full[15:0];
+                        end
 
                         score_buf[pos_idx] <= scaled_score;
                         if (pos_idx == 8'd0 || scaled_score > max_score) begin
@@ -214,12 +225,45 @@ module gqa_attention #(
                     sum_exp         <= sum_exp + {12'd0, w_e};
 
                     if (pos_idx == cur_pos) begin
-                        pos_idx <= 8'd0;
-                        dim_idx <= 5'd0;
-                        val_acc <= '0;
-                        state   <= ST_VAL_READ;
+                        pos_idx  <= 8'd0;
+                        div_rem  <= 21'd0;
+                        div_quot <= 17'd65536;
+                        div_cnt  <= 5'd17;
+                        state    <= ST_DIV_SUM;
                     end else begin
                         pos_idx <= pos_idx + 1'b1;
+                    end
+                end
+
+                // 17-cycle restoring divider: sum_exp_inv = floor(65536 / sum_exp)
+                ST_DIV_SUM: begin
+                    if (sum_exp == 20'd0) begin
+                        sum_exp_inv <= 16'd256;
+                        dim_idx     <= 5'd0;
+                        val_acc     <= '0;
+                        state       <= ST_VAL_READ;
+                    end else begin
+                        logic [20:0] rem_shift;
+                        logic [16:0] next_quot;
+
+                        rem_shift = {div_rem[19:0], div_quot[16]};
+                        if (rem_shift >= {1'b0, sum_exp}) begin
+                            div_rem   <= rem_shift - {1'b0, sum_exp};
+                            next_quot = {div_quot[15:0], 1'b1};
+                        end else begin
+                            div_rem   <= rem_shift;
+                            next_quot = {div_quot[15:0], 1'b0};
+                        end
+                        div_quot <= next_quot;
+
+                        if (div_cnt == 5'd1) begin
+                            sum_exp_inv <= next_quot[15:0];
+                            dim_idx     <= 5'd0;
+                            val_acc     <= '0;
+                            state       <= ST_VAL_READ;
+                        end else begin
+                            div_cnt <= div_cnt - 1'b1;
+                        end
                     end
                 end
 
@@ -242,17 +286,17 @@ module gqa_attention #(
                     next_val = val_acc + ($signed({20'd0, attn_w[pos_idx]}) * 28'(kv_rd_v_data));
 
                     if (pos_idx == cur_pos) begin
-                        logic signed [27:0] norm_v;
-                        norm_v = next_val >>> sum_exp_msb;
+                        logic signed [47:0] norm_full;
+                        norm_full = (48'(next_val) * $signed({32'd0, sum_exp_inv})) >>> 16;
 
                         out_we      <= 1'b1;
                         out_wr_addr <= {head_idx, dim_idx};
-                        if (norm_v > 28'sd127) begin
+                        if (norm_full > 48'sd127) begin
                             out_wr_data <= 8'sd127;
-                        end else if (norm_v < -28'sd127) begin
+                        end else if (norm_full < -48'sd127) begin
                             out_wr_data <= -8'sd127;
                         end else begin
-                            out_wr_data <= norm_v[DATA_WIDTH-1:0];
+                            out_wr_data <= norm_full[DATA_WIDTH-1:0];
                         end
 
                         val_acc <= '0;
@@ -260,7 +304,7 @@ module gqa_attention #(
 
                         if (dim_idx == 5'd31) begin
                             dim_idx <= 5'd0;
-                            if (head_idx == 2'd3) begin
+                            if (head_idx == MAX_Q_HEAD) begin
                                 state <= ST_DONE;
                             end else begin
                                 head_idx  <= head_idx + 1'b1;

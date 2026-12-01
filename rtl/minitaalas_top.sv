@@ -2,26 +2,8 @@
 // Module: minitaalas_top
 // Description:
 //   Full 4-layer BitNet b1.58 Micro-Llama SoC top-level for Digilent Arty A7-100T.
-//   Integrates:
-//     - 3 Mbps USB-UART transceiver (uart_rx_tx)
-//     - Unified 128-bit ternary weight BRAM (10,240 x 128-bit = 160 KB)
-//     - Token & Positional Embedding BRAMs (64 KB + 32 KB)
-//     - Per-layer calibrated Q0.16 scale/shift LUT ROM (32 x 32-bit)
-//     - 4x parallel 16-lane ternary MAC engines (64 lanes total, 2-stage pipelined)
-//     - Fused SubLN RMSNorm + dynamic INT8 quantizer (rmsnorm_quant)
-//     - 4-layer GQA Attention + 128 KB KV Cache (gqa_attention + gqa_kv_cache)
-//     - Streaming 512-logit Argmax (argmax_unit)
-//     - Master 4-layer autoregressive sequencer (layer_sequencer)
-//
-// Host UART Protocol (3 Mbps, 8N1):
-//   Host -> FPGA (3 bytes):
-//     [0] in_token_id[8] (bit 0 only)
-//     [1] in_token_id[7:0]
-//     [2] cur_pos[7:0]
-//   FPGA -> Host (6 bytes):
-//     [0] {7'b0, out_token_id[8]}
-//     [1] out_token_id[7:0]
-//     [2..5] total_cycles[31:0] (big-endian 32-bit hardware cycle counter)
+//   Includes self-healing 10 ms UART RX packet framing timeout to recover from
+//   USB plug-in or COM-port open glitches without pressing BTN0.
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -41,6 +23,7 @@ module minitaalas_top #(
     output logic [3:0] led           // Status & heartbeat LEDs
 );
 
+    localparam int RX_TIMEOUT_CLKS = CLK_FREQ / 100; // 10 ms framing watchdog
     wire rst_n = ~btn_rst;
 
     // ------------------------------------------------------------------------
@@ -402,6 +385,7 @@ module minitaalas_top #(
     host_state_t h_state;
     logic [1:0]  rx_idx;
     logic [2:0]  tx_idx;
+    int          rx_timeout_cnt;
     logic [8:0]  latched_out_tok;
     logic [31:0] latched_cycles;
     logic [25:0] heartbeat;
@@ -413,6 +397,7 @@ module minitaalas_top #(
             h_state         <= H_RECV;
             rx_idx          <= 2'd0;
             tx_idx          <= 3'd0;
+            rx_timeout_cnt  <= 0;
             seq_start       <= 1'b0;
             seq_in_token    <= 9'd0;
             seq_cur_pos     <= 8'd0;
@@ -435,6 +420,7 @@ module minitaalas_top #(
             case (h_state)
                 H_RECV: begin
                     if (rx_valid) begin
+                        rx_timeout_cnt <= 0;
                         case (rx_idx)
                             2'd0: begin
                                 seq_in_token[8] <= rx_data[0];
@@ -452,6 +438,13 @@ module minitaalas_top #(
                             end
                             default: rx_idx <= 2'd0;
                         endcase
+                    end else if (rx_idx != 2'd0) begin
+                        if (rx_timeout_cnt >= RX_TIMEOUT_CLKS) begin
+                            rx_idx         <= 2'd0;
+                            rx_timeout_cnt <= 0;
+                        end else begin
+                            rx_timeout_cnt <= rx_timeout_cnt + 1;
+                        end
                     end
                 end
 

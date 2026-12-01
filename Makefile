@@ -21,7 +21,7 @@ EXTRA_ARGS += -Wall --trace
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: lint sim-argmax sim-e2e weights bitstream program
+.PHONY: lint sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-all weights bitstream program
 lint:
 	verilator --lint-only -Wall -Irtl --top-module minitaalas_top \
 		rtl/bitlinear_mac16.sv \
@@ -38,8 +38,16 @@ lint:
 sim-argmax:
 	$(MAKE) TOPLEVEL=argmax_unit MODULE=test_argmax_unit
 
+sim-rmsnorm:
+	$(MAKE) TOPLEVEL=rmsnorm_quant MODULE=test_rmsnorm_quant
+
+sim-gqa:
+	$(MAKE) TOPLEVEL=gqa_attention MODULE=test_gqa_attention
+
 sim-e2e:
 	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="-Wall -GBAUD_RATE=10000000"
+
+sim-all: lint sim sim-argmax sim-rmsnorm sim-gqa sim-e2e
 
 weights:
 	python3 python/train_bitnet_micro.py

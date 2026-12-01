@@ -4,13 +4,8 @@
 //   Master Control FSM for the 4-layer BitNet b1.58 Micro-Llama accelerator.
 //   Drives 4x parallel 16-lane ternary MAC engines (64 lanes total) from a
 //   128-bit unified contiguous weight BRAM and applies per-layer calibrated
-//   fixed-point (Q0.16 scale + shift) requantization for ReLU^2 & residual
-//   dynamic range preservation.
-//
-//   Forward Pass:
-//     Token/Pos Emb -> 4x [SubLN -> Q/K/V -> GQA -> Wo + Resid
-//                          -> SubLN -> FFN Up (ReLU^2) -> SubLN -> FFN Down + Resid]
-//     -> Final SubLN -> LM Head (512 logits) -> Argmax -> Next Token ID
+//   fixed-point (Q0.16 scale + shift) requantization with saturating INT16
+//   residual accumulation.
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -102,19 +97,6 @@ module layer_sequencer #(
     input  logic [8:0]         argmax_m_token_id
 );
 
-    // ------------------------------------------------------------------------
-    // Unified Contiguous 128-Bit Weight BRAM Offsets (64 ternary weights/word)
-    // Computes 4 output neurons in parallel per row-group:
-    //   Wq:     (128/4)=32 groups x  8 beats =   256 words
-    //   Wk:     ( 64/4)=16 groups x  8 beats =   128 words
-    //   Wv:     ( 64/4)=16 groups x  8 beats =   128 words
-    //   Wo:     (128/4)=32 groups x  8 beats =   256 words
-    //   W_up:   (384/4)=96 groups x  8 beats =   768 words
-    //   W_down: (128/4)=32 groups x 24 beats =   768 words
-    //   Total per layer                      = 2,304 words (4 layers = 9,216)
-    //   LM_Head:(512/4)=128 groups x 8 beats = 1,024 words (offset 9,216)
-    //   Total Unified Depth                  = 10,240 words (160 KB)
-    // ------------------------------------------------------------------------
     localparam logic [13:0] LAYER_STRIDE = 14'd2304;
     localparam logic [13:0] OFF_WQ       = 14'd0;
     localparam logic [13:0] OFF_WK       = 14'd256;
@@ -474,7 +456,10 @@ module layer_sequencer #(
                             kv_wr_v_data <= sat8;
                         end
                         OP_PROJ_O, OP_FFN_DOWN: begin
-                            resid_buf[full_row[6:0]] <= resid_buf[full_row[6:0]] + sat16;
+                            logic signed [16:0] res_sum;
+                            res_sum = 17'(resid_buf[full_row[6:0]]) + 17'(sat16);
+                            resid_buf[full_row[6:0]] <= (res_sum > 17'sd32767)  ? 16'sd32767  :
+                                                        (res_sum < -17'sd32768) ? -16'sd32768 : res_sum[15:0];
                         end
                         OP_FFN_UP: begin
                             if (scaled_full <= 48'sd0) begin

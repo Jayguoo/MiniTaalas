@@ -3,7 +3,7 @@
 // Description:
 //   High-speed 8N1 UART transceiver for Digilent Arty A7-100T (FT2232HQ).
 //   Defaults to 100 MHz system clock and 3,000,000 baud (3 Mbps) for fast
-//   token streaming, configurable via CLKS_PER_BIT parameter.
+//   token streaming. Validates stop bit to reject USB plug-in line breaks.
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -33,7 +33,7 @@ module uart_rx_tx #(
     localparam int HALF_BIT     = CLKS_PER_BIT / 2;
 
     // ------------------------------------------------------------------------
-    // UART RX (2-FF synchronizer + mid-bit sampling)
+    // UART RX (2-FF synchronizer + mid-bit sampling + stop-bit validation)
     // ------------------------------------------------------------------------
     logic rx_sync_0, rx_sync_1;
     always_ff @(posedge clk or negedge rst_n) begin
@@ -102,9 +102,11 @@ module uart_rx_tx #(
                 RX_STOP: begin
                     if (rx_clk_cnt == CLKS_PER_BIT - 1) begin
                         rx_clk_cnt <= 0;
-                        rx_valid   <= 1'b1;
-                        rx_data    <= rx_shift;
-                        rx_state   <= RX_IDLE;
+                        if (rx_sync_1 == 1'b1) begin
+                            rx_valid <= 1'b1;
+                            rx_data  <= rx_shift;
+                        end
+                        rx_state <= RX_IDLE;
                     end else begin
                         rx_clk_cnt <= rx_clk_cnt + 1;
                     end

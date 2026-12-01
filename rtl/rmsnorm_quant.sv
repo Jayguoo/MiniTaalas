@@ -6,12 +6,14 @@
 //
 //   Pipeline Phases:
 //     1. S_LOAD: Stream in `vec_len` signed INT16 activations, buffer them in
-//        on-chip RAM, and accumulate sum(x^2) via DSP48E1.
-//     2. S_NORM: Compute inv_rms via leading-one normalization + 64-entry
-//        rsqrt LUT, scale each buffered x[i] into normalized INT16, and track
-//        the post-norm absmax value.
-//     3. S_EMIT: Multiply each normalized element by (127 / absmax) using a
-//        reciprocal LUT and stream out signed INT8 [-127, 127] over AXI4-Stream.
+//        on-chip RAM, and accumulate sum(x^2).
+//     2. S_CALC_RMS: Compute Q1.15 inv_rms approximation via leading-one shift.
+//     3. S_NORM_PASS: Scale each buffered x[i] into Q8.8 INT16 (preserving 8
+//        fractional bits) and track post-norm absmax.
+//     4. S_CALC_QUANT: Run 16-cycle restoring divider for exact Q8.8
+//        quant_mult = (127 * 256) / max_abs_norm.
+//     5. S_EMIT / S_EMIT_WAIT: Stream out signed INT8 [-127, 127] over
+//        AXI4-Stream with full tvalid/tready backpressure safety on tlast.
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -46,7 +48,8 @@ module rmsnorm_quant #(
         S_CALC_RMS,
         S_NORM_PASS,
         S_CALC_QUANT,
-        S_EMIT
+        S_EMIT,
+        S_EMIT_WAIT
     } state_t;
 
     state_t state;
@@ -60,13 +63,19 @@ module rmsnorm_quant #(
     logic [47:0]       sum_sq;
     logic [15:0]       inv_rms_q15;    // Q1.15 approximate 1/sqrt(mean_sq)
     logic [15:0]       max_abs_norm;
-    logic [15:0]       quant_mult_q8;  // Q8.8 approximate (127 / max_abs_norm)
+    logic [15:0]       quant_mult_q8;  // Exact Q8.8 (127 * 256 / max_abs_norm)
+
+    // 16-cycle restoring divider registers for exact absmax reciprocal
+    logic [16:0]       div_rem;
+    logic [15:0]       div_quot;
+    logic [4:0]        div_cnt;
 
     assign s_axis_tready = (state == S_LOAD);
 
     // ------------------------------------------------------------------------
     // Combinational Helper: Leading-One Position + Coarse rsqrt LUT
-    // Approximates 1 / sqrt(mean_sq) in Q1.15 format without hardware divider
+    // Approximates 1 / sqrt(mean_sq) in Q1.15 format without hardware divider.
+    // Note: Any global constant error cancels out during absmax quantization.
     // ------------------------------------------------------------------------
     logic [31:0] mean_sq;
     logic [4:0]  msb_pos;
@@ -98,28 +107,6 @@ module rmsnorm_quant #(
     end
 
     // ------------------------------------------------------------------------
-    // Combinational Helper: Reciprocal for absmax INT8 scaling (127 * 256 / max)
-    // ------------------------------------------------------------------------
-    logic [3:0]  max_msb;
-    logic [15:0] recip_approx;
-
-    always_comb begin
-        max_msb = 4'd0;
-        for (int b = 0; b < 16; b++) begin
-            if (max_abs_norm[b]) begin
-                max_msb = 4'(b);
-            end
-        end
-
-        if (max_abs_norm == 16'd0) begin
-            recip_approx = 16'd256; // 1.0 in Q8.8
-        end else begin
-            // Approximate (127 << 8) / 2^max_msb
-            recip_approx = 16'd32512 >> max_msb;
-        end
-    end
-
-    // ------------------------------------------------------------------------
     // Main FSM
     // ------------------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
@@ -130,6 +117,9 @@ module rmsnorm_quant #(
             inv_rms_q15   <= '0;
             max_abs_norm  <= '0;
             quant_mult_q8 <= '0;
+            div_rem       <= '0;
+            div_quot      <= '0;
+            div_cnt       <= '0;
             m_axis_tvalid <= 1'b0;
             m_axis_tdata  <= '0;
             m_axis_tlast  <= 1'b0;
@@ -140,8 +130,10 @@ module rmsnorm_quant #(
                     m_axis_tvalid <= 1'b0;
                     m_axis_tlast  <= 1'b0;
                     if (s_axis_tvalid) begin
+                        logic signed [31:0] x_ext;
                         logic signed [31:0] sq;
-                        sq = 32'(s_axis_tdata) * 32'(s_axis_tdata);
+                        x_ext = 32'(s_axis_tdata);
+                        sq    = x_ext * x_ext;
                         vec_buf[idx] <= s_axis_tdata;
                         sum_sq       <= (idx == '0) ? {16'd0, sq} : (sum_sq + {16'd0, sq});
 
@@ -162,15 +154,25 @@ module rmsnorm_quant #(
                     state        <= S_NORM_PASS;
                 end
 
-                // Phase 3: Scale buffer by inv_rms & track absmax
+                // Phase 3: Scale buffer by inv_rms into Q8.8 INT16 & track absmax
                 S_NORM_PASS: begin
                     logic signed [31:0] prod;
+                    logic signed [31:0] shifted;
                     logic signed [15:0] norm_val;
                     logic [15:0]        abs_val;
 
-                    prod     = 32'(vec_buf[idx]) * $signed({16'd0, inv_rms_q15});
-                    norm_val = prod[30:15]; // Q1.15 right-shift by 15
-                    abs_val  = norm_val[15] ? (~norm_val + 16'd1) : norm_val;
+                    prod    = 32'(vec_buf[idx]) * $signed({16'd0, inv_rms_q15});
+                    shifted = prod >>> 7; // Q8.8: preserves 8 fractional bits (1.0 = 256)
+
+                    if (shifted > 32'sd32767) begin
+                        norm_val = 16'sd32767;
+                    end else if (shifted < -32'sd32767) begin
+                        norm_val = -16'sd32767;
+                    end else begin
+                        norm_val = shifted[15:0];
+                    end
+
+                    abs_val = norm_val[15] ? (~norm_val + 16'd1) : norm_val;
 
                     vec_buf[idx] <= norm_val;
                     if (abs_val > max_abs_norm) begin
@@ -178,18 +180,44 @@ module rmsnorm_quant #(
                     end
 
                     if (idx == vec_len_m1) begin
-                        idx   <= '0;
-                        state <= S_CALC_QUANT;
+                        idx      <= '0;
+                        div_rem  <= 17'd0;
+                        div_quot <= 16'd32512; // 127 << 8
+                        div_cnt  <= 5'd16;
+                        state    <= S_CALC_QUANT;
                     end else begin
                         idx <= idx + 1'b1;
                     end
                 end
 
-                // Phase 4: Latch dynamic INT8 quantization scale
+                // Phase 4: 16-cycle restoring divider for exact (127 * 256) / max_abs_norm
                 S_CALC_QUANT: begin
-                    quant_mult_q8 <= recip_approx;
-                    idx           <= '0;
-                    state         <= S_EMIT;
+                    if (max_abs_norm == 16'd0) begin
+                        quant_mult_q8 <= 16'd0;
+                        idx           <= '0;
+                        state         <= S_EMIT;
+                    end else begin
+                        logic [16:0] rem_shift;
+                        logic [15:0] next_quot;
+
+                        rem_shift = {div_rem[15:0], div_quot[15]};
+                        if (rem_shift >= {1'b0, max_abs_norm}) begin
+                            div_rem   <= rem_shift - {1'b0, max_abs_norm};
+                            next_quot = {div_quot[14:0], 1'b1};
+                        end else begin
+                            div_rem   <= rem_shift;
+                            next_quot = {div_quot[14:0], 1'b0};
+                        end
+                        div_quot <= next_quot;
+
+                        if (div_cnt == 5'd1) begin
+                            quant_mult_q8 <= next_quot;
+                            idx           <= '0;
+                            state         <= S_EMIT;
+                        end else begin
+                            div_cnt <= div_cnt - 1'b1;
+                        end
+                    end
                 end
 
                 // Phase 5: Stream out quantized INT8 activations [-127, 127]
@@ -214,10 +242,19 @@ module rmsnorm_quant #(
 
                         if (idx == vec_len_m1) begin
                             idx   <= '0;
-                            state <= S_LOAD;
+                            state <= S_EMIT_WAIT;
                         end else begin
                             idx <= idx + 1'b1;
                         end
+                    end
+                end
+
+                // Phase 6: Hold final beat valid until downstream accepts tlast
+                S_EMIT_WAIT: begin
+                    if (m_axis_tready) begin
+                        m_axis_tvalid <= 1'b0;
+                        m_axis_tlast  <= 1'b0;
+                        state         <= S_LOAD;
                     end
                 end
 
