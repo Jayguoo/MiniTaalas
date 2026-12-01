@@ -14,7 +14,7 @@ Inspired by Taalas's hardwired silicon architecture, **MiniTaalas** bypasses ext
   - `2'b01` $\rightarrow$ `+1` (add activation)
   - `2'b00` $\rightarrow$ `0` (mask / zero)
   - `2'b11` $\rightarrow$ `-1` (subtract activation)
-- **Footprint:** ~840K parameters $\rightarrow$ **~210 KB** packed BRAM (well within the XC7A100T's ~607 KB BRAM budget).
+- **Footprint:** ~840K parameters $\rightarrow$ **~210 KB** packed BRAM + **128 KB** GQA KV-cache BRAM (well within the XC7A100T's ~607 KB BRAM budget).
 
 ---
 
@@ -24,9 +24,15 @@ Inspired by Taalas's hardwired silicon architecture, **MiniTaalas** bypasses ext
 MiniTaalas/
 ├── python/
 │   ├── train_bitnet_micro.py   # QAT BitNet b1.58 Micro-Llama model & Vivado .mem exporter
-│   └── requirements.txt        # PyTorch & NumPy dependencies
+│   ├── host_benchmark.py       # 3 Mbps UART host driver & hardware cycle-counter benchmark
+│   └── requirements.txt        # PyTorch, NumPy, pyserial, and cocotb dependencies
 ├── rtl/
-│   └── bitlinear_mac16.sv      # 16-lane multiplier-free ternary dot-product engine (AXI4-Stream)
+│   ├── bitlinear_mac16.sv      # 16-lane multiplier-free ternary dot-product engine (AXI4-Stream)
+│   ├── weight_rom.sv           # Synchronous Block RAM ROM initialized via $readmemh
+│   ├── post_proc_requant.sv    # Pipelined bias-add, ReLU^2, fixed-point scale & INT8 saturation
+│   ├── gqa_kv_cache.sv         # On-chip BRAM Grouped-Query Attention KV cache (4 layers x 256 seq)
+│   ├── uart_rx_tx.sv           # 3 Mbps 8N1 USB-UART transceiver for Arty A7 FT2232HQ
+│   └── minitaalas_top.sv       # Top-level Arty A7-100T wrapper with cycle-accurate latency counter
 ├── tb/
 │   └── test_bitlinear_mac16.py # cocotb + Verilator cycle-accurate testbench vs. Python golden model
 ├── constraints/
@@ -38,7 +44,7 @@ MiniTaalas/
 
 ## Quick Start
 
-### 1. Export Ternary Weights & Golden Vectors
+### 1. Export Ternary Weights
 ```bash
 pip install -r python/requirements.txt
 python python/train_bitnet_micro.py
@@ -50,7 +56,11 @@ make lint
 make sim
 ```
 
-### 3. Synthesize for Arty A7-100T (`AMD Vivado`)
-1. Create a new RTL project targeting **`xc7a100tcsg324-1`**.
-2. Add `rtl/bitlinear_mac16.sv`, `constraints/arty_a7_100t.xdc`, and generated `.mem` files from `rtl_weights/`.
-3. Run Synthesis, Implementation, and Bitstream Generation (verify `WNS >= 0 ns`).
+### 3. Synthesize & Run on Arty A7-100T (`AMD Vivado`)
+1. Create a new RTL project targeting **`xc7a100tcsg324-1`** with top module `minitaalas_top`.
+2. Add all files in `rtl/`, `constraints/arty_a7_100t.xdc`, and `rtl_weights/blocks_0_wq.mem`.
+3. Generate the bitstream (`WNS >= 0 ns` at 100 MHz) and program the board.
+4. Benchmark live hardware execution from your PC:
+```bash
+python python/host_benchmark.py --port /dev/ttyUSB1 --mem rtl_weights/blocks_0_wq.mem
+```
