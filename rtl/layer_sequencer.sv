@@ -127,10 +127,12 @@ module layer_sequencer #(
     typedef enum logic [3:0] {
         ST_IDLE,
         ST_INIT_EMB_RD,
+        ST_INIT_EMB_WAIT,
         ST_INIT_EMB_LATCH,
         ST_NORM_FEED,
         ST_NORM_DRAIN,
         ST_MATVEC_FETCH,
+        ST_MATVEC_ROM_WAIT,
         ST_MATVEC_EXEC,
         ST_MATVEC_WAIT,
         ST_MATVEC_DRAIN,
@@ -184,6 +186,15 @@ module layer_sequencer #(
     assign gqa_q_rd_data = q_buf[gqa_q_rd_addr];
     assign mac_wgt_bus   = wrom_dout;
     assign total_cycles  = cycle_cnt;
+
+    // Combinational AXI4-Stream drives for cycle-exact handshakes
+    assign mac_in_valid  = (state == ST_MATVEC_EXEC);
+    assign mac_clear     = (beat_idx == 5'd0);
+    assign mac_last      = (beat_idx == beat_max);
+
+    assign norm_s_valid  = (state == ST_NORM_FEED);
+    assign norm_s_data   = (cur_op == OP_FFN_DOWN_NORM) ? ffn_hid_buf[norm_idx]
+                                                        : resid_buf[norm_idx[6:0]];
 
     // Drive per-layer scale ROM address combinationally from current op & layer
     always_comb begin
@@ -258,13 +269,8 @@ module layer_sequencer #(
             pos_emb_addr   <= '0;
             wrom_en        <= 1'b0;
             wrom_addr      <= '0;
-            mac_clear      <= 1'b0;
-            mac_last       <= 1'b0;
-            mac_in_valid   <= 1'b0;
             mac_out_ready  <= 1'b0;
             norm_mode_384  <= 1'b0;
-            norm_s_valid   <= 1'b0;
-            norm_s_data    <= '0;
             norm_m_ready   <= 1'b0;
             gqa_start      <= 1'b0;
             kv_we          <= 1'b0;
@@ -286,8 +292,6 @@ module layer_sequencer #(
             token_done     <= 1'b0;
             emb_re         <= 1'b0;
             wrom_en        <= 1'b0;
-            mac_in_valid   <= 1'b0;
-            norm_s_valid   <= 1'b0;
             gqa_start      <= 1'b0;
             kv_we          <= 1'b0;
             argmax_s_valid <= 1'b0;
@@ -306,15 +310,20 @@ module layer_sequencer #(
                     end
                 end
 
-                // Issue synchronous BRAM reads for tok_emb[in_token_id, d] and pos_emb[cur_pos, d]
+                // Cycle 1: Register synchronous BRAM addresses & enable for embeddings
                 ST_INIT_EMB_RD: begin
                     emb_re       <= 1'b1;
                     tok_emb_addr <= {in_token_id, norm_idx[6:0]};
                     pos_emb_addr <= {cur_pos, norm_idx[6:0]};
-                    state        <= ST_INIT_EMB_LATCH;
+                    state        <= ST_INIT_EMB_WAIT;
                 end
 
-                // Latch tok_emb + pos_emb into INT16 residual stream
+                // Cycle 2: Embedding BRAMs sample emb_re/addr and update dout on this posedge
+                ST_INIT_EMB_WAIT: begin
+                    state <= ST_INIT_EMB_LATCH;
+                end
+
+                // Cycle 3: Latch valid tok_emb_dout + pos_emb_dout into INT16 residual stream
                 ST_INIT_EMB_LATCH: begin
                     resid_buf[norm_idx[6:0]] <= 16'(tok_emb_dout) + 16'(pos_emb_dout);
                     if (norm_idx == 9'd127) begin
@@ -329,14 +338,10 @@ module layer_sequencer #(
                     end
                 end
 
-                // Feed INT16 vector into rmsnorm_quant
+                // Feed INT16 vector into rmsnorm_quant (norm_s_valid/data driven combinationally)
                 ST_NORM_FEED: begin
-                    norm_s_valid <= 1'b1;
-                    norm_s_data  <= (cur_op == OP_FFN_DOWN_NORM) ? ffn_hid_buf[norm_idx]
-                                                                 : resid_buf[norm_idx[6:0]];
-                    if (norm_s_ready && norm_s_valid) begin
+                    if (norm_s_ready) begin
                         if (norm_idx == norm_max) begin
-                            norm_s_valid <= 1'b0;
                             norm_idx     <= 9'd0;
                             norm_m_ready <= 1'b1;
                             state        <= ST_NORM_DRAIN;
@@ -394,19 +399,20 @@ module layer_sequencer #(
                     end
                 end
 
-                // Fetch 128-bit packed ternary weight word (4 rows x 16 weights)
+                // Cycle 1: Register 128-bit weight BRAM address & enable
                 ST_MATVEC_FETCH: begin
                     wrom_en   <= 1'b1;
                     wrom_addr <= base_w_addr + (14'(row_grp_idx) * (14'(beat_max) + 14'd1)) + 14'(beat_idx);
-                    state     <= ST_MATVEC_EXEC;
+                    state     <= ST_MATVEC_ROM_WAIT;
                 end
 
-                // Drive all 4 parallel 16-lane ternary MAC engines in lockstep
-                ST_MATVEC_EXEC: begin
-                    mac_in_valid <= 1'b1;
-                    mac_clear    <= (beat_idx == 5'd0);
-                    mac_last     <= (beat_idx == beat_max);
+                // Cycle 2: Unified weight BRAM samples wrom_en/wrom_addr and updates wrom_dout
+                ST_MATVEC_ROM_WAIT: begin
+                    state <= ST_MATVEC_EXEC;
+                end
 
+                // Cycle 3: Drive aligned (act[beat_idx], wgt[beat_idx]) into all 4 parallel MACs
+                ST_MATVEC_EXEC: begin
                     if (mac_in_ready) begin
                         if (beat_idx == beat_max) begin
                             mac_out_ready <= 1'b1;

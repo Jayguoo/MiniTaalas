@@ -1,6 +1,8 @@
 TOPLEVEL_LANG ?= verilog
 SIM ?= verilator
 
+export PYTHONPATH := $(PWD)/tb:$(PYTHONPATH)
+
 VERILOG_SOURCES += $(PWD)/rtl/bitlinear_mac16.sv \
                    $(PWD)/rtl/weight_rom.sv \
                    $(PWD)/rtl/post_proc_requant.sv \
@@ -15,7 +17,7 @@ VERILOG_SOURCES += $(PWD)/rtl/bitlinear_mac16.sv \
 TOPLEVEL ?= bitlinear_mac16
 MODULE ?= test_bitlinear_mac16
 
-EXTRA_ARGS += --Wall --trace
+EXTRA_ARGS += -Wall --trace
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
@@ -37,7 +39,7 @@ sim-argmax:
 	$(MAKE) TOPLEVEL=argmax_unit MODULE=test_argmax_unit
 
 sim-e2e:
-	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="--Wall -GBAUD_RATE=10000000"
+	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="-Wall -GBAUD_RATE=10000000"
 
 weights:
 	python3 python/train_bitnet_micro.py

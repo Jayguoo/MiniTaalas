@@ -54,12 +54,14 @@ module gqa_attention #(
     output logic signed [DATA_WIDTH-1:0]    out_wr_data
 );
 
-    typedef enum logic [2:0] {
+    typedef enum logic [3:0] {
         ST_IDLE,
         ST_QK_READ,
+        ST_QK_WAIT,
         ST_QK_ACC,
         ST_SOFTMAX,
         ST_VAL_READ,
+        ST_VAL_WAIT,
         ST_VAL_ACC,
         ST_DONE
     } state_t;
@@ -148,16 +150,21 @@ module gqa_attention #(
                     end
                 end
 
-                // Issue BRAM read for Q[head, dim] and K[pos, kv_head, dim]
+                // Cycle 1: Register Q address and KV-cache BRAM read enable/address
                 ST_QK_READ: begin
                     q_rd_addr <= {head_idx, dim_idx};
                     kv_re     <= 1'b1;
                     kv_rd_pos <= pos_idx;
                     kv_rd_dim <= dim_idx;
-                    state     <= ST_QK_ACC;
+                    state     <= ST_QK_WAIT;
                 end
 
-                // Accumulate Q * K (1-cycle BRAM latency)
+                // Cycle 2: KV-cache BRAM samples kv_re/addr and updates kv_rd_k_data
+                ST_QK_WAIT: begin
+                    state <= ST_QK_ACC;
+                end
+
+                // Cycle 3: Accumulate aligned Q[head, dim] * K[pos, kv_head, dim]
                 ST_QK_ACC: begin
                     logic signed [23:0] next_dot;
                     next_dot = dot_acc + (24'(q_rd_data) * 24'(kv_rd_k_data));
@@ -216,15 +223,20 @@ module gqa_attention #(
                     end
                 end
 
-                // Issue BRAM read for V[pos, kv_head, dim]
+                // Cycle 1: Register KV-cache BRAM read enable/address for V[pos, kv_head, dim]
                 ST_VAL_READ: begin
                     kv_re     <= 1'b1;
                     kv_rd_pos <= pos_idx;
                     kv_rd_dim <= dim_idx;
-                    state     <= ST_VAL_ACC;
+                    state     <= ST_VAL_WAIT;
                 end
 
-                // Accumulate weighted V sum and normalize by sum_exp
+                // Cycle 2: KV-cache BRAM samples kv_re/addr and updates kv_rd_v_data
+                ST_VAL_WAIT: begin
+                    state <= ST_VAL_ACC;
+                end
+
+                // Cycle 3: Accumulate aligned attn_w[pos] * V[pos, kv_head, dim]
                 ST_VAL_ACC: begin
                     logic signed [27:0] next_val;
                     next_val = val_acc + ($signed({20'd0, attn_w[pos_idx]}) * 28'(kv_rd_v_data));
