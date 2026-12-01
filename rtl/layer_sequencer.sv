@@ -33,9 +33,16 @@ module layer_sequencer #(
     output logic [8:0]  out_token_id,
     output logic [31:0] total_cycles,
 
-    // Unified Contiguous Weight BRAM Interface (32-bit packed ternary words)
+    // Token & Positional Embedding BRAM Read Interfaces (INT8)
+    output logic               emb_re,
+    output logic [15:0]        tok_emb_addr,
+    input  logic signed [7:0]  tok_emb_dout,
+    output logic [14:0]        pos_emb_addr,
+    input  logic signed [7:0]  pos_emb_dout,
+
+    // Unified Contiguous Weight BRAM Interface (40,960 x 32-bit packed ternary words)
     output logic        wrom_en,
-    output logic [16:0] wrom_addr,
+    output logic [15:0] wrom_addr,
     input  logic [31:0] wrom_dout,
 
     // BitLinear 16-Lane Ternary MAC Interface
@@ -99,19 +106,21 @@ module layer_sequencer #(
     //   W_down: 128 x 384 = 49,152 w -> 3,072 words
     //   Total per layer              = 9,216 words (4 layers = 36,864 words)
     //   LM_Head: 512 x 128 = 65,536 w -> 4,096 words (starts at word 36,864)
+    //   Total Unified Depth          = 40,960 words (160 KB)
     // ------------------------------------------------------------------------
-    localparam logic [16:0] LAYER_STRIDE = 17'd9216;
-    localparam logic [16:0] OFF_WQ       = 17'd0;
-    localparam logic [16:0] OFF_WK       = 17'd1024;
-    localparam logic [16:0] OFF_WV       = 17'd1536;
-    localparam logic [16:0] OFF_WO       = 17'd2048;
-    localparam logic [16:0] OFF_WUP      = 17'd3072;
-    localparam logic [16:0] OFF_WDOWN    = 17'd6144;
-    localparam logic [16:0] OFF_LM_HEAD  = 17'd36864;
+    localparam logic [15:0] LAYER_STRIDE = 16'd9216;
+    localparam logic [15:0] OFF_WQ       = 16'd0;
+    localparam logic [15:0] OFF_WK       = 16'd1024;
+    localparam logic [15:0] OFF_WV       = 16'd1536;
+    localparam logic [15:0] OFF_WO       = 16'd2048;
+    localparam logic [15:0] OFF_WUP      = 16'd3072;
+    localparam logic [15:0] OFF_WDOWN    = 16'd6144;
+    localparam logic [15:0] OFF_LM_HEAD  = 16'd36864;
 
     typedef enum logic [3:0] {
         ST_IDLE,
-        ST_INIT_EMB,
+        ST_INIT_EMB_RD,
+        ST_INIT_EMB_LATCH,
         ST_NORM_FEED,
         ST_NORM_DRAIN,
         ST_MATVEC_FETCH,
@@ -122,7 +131,6 @@ module layer_sequencer #(
         ST_DONE
     } fsm_t;
 
-    // Sub-step within each layer / head
     typedef enum logic [3:0] {
         OP_ATTN_NORM,
         OP_PROJ_Q,
@@ -156,7 +164,7 @@ module layer_sequencer #(
     logic [4:0]  beat_max;      // 7 for 128-wide, 23 for 384-wide
     logic [8:0]  norm_idx;
     logic [8:0]  norm_max;
-    logic [16:0] base_w_addr;
+    logic [15:0] base_w_addr;
     logic [31:0] cycle_cnt;
 
     assign gqa_layer_idx = layer_cnt;
@@ -185,10 +193,10 @@ module layer_sequencer #(
         end
     end
 
-    // Helper function: compute weight BRAM base address for current op & layer
-    function automatic logic [16:0] get_op_base(input op_t op, input logic [1:0] lyr);
-        logic [16:0] lyr_off;
-        lyr_off = {15'd0, lyr} * LAYER_STRIDE;
+    // Compute unified weight BRAM base address for current op & layer
+    function automatic logic [15:0] get_op_base(input op_t op, input logic [1:0] lyr);
+        logic [15:0] lyr_off;
+        lyr_off = {14'd0, lyr} * LAYER_STRIDE;
         case (op)
             OP_PROJ_Q:   get_op_base = lyr_off + OFF_WQ;
             OP_PROJ_K:   get_op_base = lyr_off + OFF_WK;
@@ -197,7 +205,7 @@ module layer_sequencer #(
             OP_FFN_UP:   get_op_base = lyr_off + OFF_WUP;
             OP_FFN_DOWN: get_op_base = lyr_off + OFF_WDOWN;
             OP_LM_HEAD:  get_op_base = OFF_LM_HEAD;
-            default:     get_op_base = 17'd0;
+            default:     get_op_base = 16'd0;
         endcase
     endfunction
 
@@ -216,6 +224,9 @@ module layer_sequencer #(
             cycle_cnt      <= '0;
             token_done     <= 1'b0;
             out_token_id   <= '0;
+            emb_re         <= 1'b0;
+            tok_emb_addr   <= '0;
+            pos_emb_addr   <= '0;
             wrom_en        <= 1'b0;
             wrom_addr      <= '0;
             mac_clear      <= 1'b0;
@@ -241,6 +252,7 @@ module layer_sequencer #(
         end else begin
             // Default single-cycle strobes low
             token_done     <= 1'b0;
+            emb_re         <= 1'b0;
             wrom_en        <= 1'b0;
             mac_in_valid   <= 1'b0;
             norm_s_valid   <= 1'b0;
@@ -258,13 +270,21 @@ module layer_sequencer #(
                         cycle_cnt <= 32'd0;
                         layer_cnt <= 2'd0;
                         norm_idx  <= 9'd0;
-                        state     <= ST_INIT_EMB;
+                        state     <= ST_INIT_EMB_RD;
                     end
                 end
 
-                // Seed INT16 residual stream (placeholder hook for Token + Pos Emb ROM)
-                ST_INIT_EMB: begin
-                    resid_buf[norm_idx[6:0]] <= $signed({7'd0, in_token_id}) + $signed({8'd0, cur_pos});
+                // Issue synchronous BRAM reads for tok_emb[in_token_id, d] and pos_emb[cur_pos, d]
+                ST_INIT_EMB_RD: begin
+                    emb_re       <= 1'b1;
+                    tok_emb_addr <= {in_token_id, norm_idx[6:0]};
+                    pos_emb_addr <= {cur_pos, norm_idx[6:0]};
+                    state        <= ST_INIT_EMB_LATCH;
+                end
+
+                // Latch tok_emb + pos_emb into INT16 residual stream
+                ST_INIT_EMB_LATCH: begin
+                    resid_buf[norm_idx[6:0]] <= 16'(tok_emb_dout) + 16'(pos_emb_dout);
                     if (norm_idx == 9'd127) begin
                         cur_op        <= OP_ATTN_NORM;
                         norm_idx      <= 9'd0;
@@ -273,6 +293,7 @@ module layer_sequencer #(
                         state         <= ST_NORM_FEED;
                     end else begin
                         norm_idx <= norm_idx + 1'b1;
+                        state    <= ST_INIT_EMB_RD;
                     end
                 end
 
@@ -302,7 +323,6 @@ module layer_sequencer #(
                             out_row_idx  <= 10'd0;
                             beat_idx     <= 5'd0;
 
-                            // Transition to the next BitLinear projection
                             case (cur_op)
                                 OP_ATTN_NORM: begin
                                     cur_op      <= OP_PROJ_Q;
@@ -345,7 +365,7 @@ module layer_sequencer #(
                 // Fetch 32-bit packed ternary weight word from unified BRAM
                 ST_MATVEC_FETCH: begin
                     wrom_en   <= 1'b1;
-                    wrom_addr <= base_w_addr + (17'(out_row_idx) * (17'(beat_max) + 17'd1)) + 17'(beat_idx);
+                    wrom_addr <= base_w_addr + (16'(out_row_idx) * (16'(beat_max) + 16'd1)) + 16'(beat_idx);
                     state     <= ST_MATVEC_EXEC;
                 end
 
@@ -373,7 +393,7 @@ module layer_sequencer #(
                         logic signed [15:0] sat16;
                         logic signed [23:0] scaled;
 
-                        scaled = mac_out_data >>> 4; // Baseline shift; replaceable per-layer
+                        scaled = mac_out_data >>> 4;
                         sat8   = (scaled > 24'sd127)  ? 8'sd127  :
                                  (scaled < -24'sd127) ? -8'sd127 : scaled[7:0];
                         sat16  = (scaled > 24'sd32767)  ? 16'sd32767  :
@@ -394,11 +414,9 @@ module layer_sequencer #(
                                 kv_wr_v_data <= sat8;
                             end
                             OP_PROJ_O, OP_FFN_DOWN: begin
-                                // Residual addition in INT16
                                 resid_buf[out_row_idx[6:0]] <= resid_buf[out_row_idx[6:0]] + sat16;
                             end
                             OP_FFN_UP: begin
-                                // Squared ReLU: max(0, x)^2 -> INT16
                                 if (scaled <= 24'sd0) begin
                                     ffn_hid_buf[out_row_idx[8:0]] <= 16'sd0;
                                 end else begin
@@ -416,7 +434,6 @@ module layer_sequencer #(
                             default: ;
                         endcase
 
-                        // Advance row or move to next pipeline operation
                         if (out_row_idx == out_row_max) begin
                             out_row_idx <= 10'd0;
                             beat_idx    <= 5'd0;
@@ -484,7 +501,6 @@ module layer_sequencer #(
                     end
                 end
 
-                // Wait for Grouped-Query Attention engine to finish all 4 heads
                 ST_RUN_GQA: begin
                     if (gqa_done) begin
                         cur_op      <= OP_PROJ_O;
@@ -497,7 +513,6 @@ module layer_sequencer #(
                     end
                 end
 
-                // Latch winning token ID from Argmax
                 ST_WAIT_ARGMAX: begin
                     if (argmax_m_valid) begin
                         out_token_id <= argmax_m_token_id;

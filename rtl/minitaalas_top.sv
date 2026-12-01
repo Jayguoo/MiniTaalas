@@ -1,21 +1,36 @@
 // ============================================================================
 // Module: minitaalas_top
 // Description:
-//   Top-level hardware wrapper for the Digilent Arty A7-100T.
-//   Connects the 3 Mbps UART host interface, 16-lane BitLinear ternary engine,
-//   BRAM weight ROM, hardware cycle counter, and post-processing quantizer.
+//   Full 4-layer BitNet b1.58 Micro-Llama SoC top-level for Digilent Arty A7-100T.
+//   Integrates:
+//     - 3 Mbps USB-UART transceiver (uart_rx_tx)
+//     - Unified contiguous ternary weight BRAM (40,960 x 32-bit = 160 KB)
+//     - Token & Positional Embedding BRAMs (64 KB + 32 KB)
+//     - 16-lane multiplier-free ternary MAC engine (bitlinear_mac16)
+//     - Fused SubLN RMSNorm + dynamic INT8 quantizer (rmsnorm_quant)
+//     - 4-layer GQA Attention + 128 KB KV Cache (gqa_attention + gqa_kv_cache)
+//     - Streaming 512-logit Argmax (argmax_unit)
+//     - Master 4-layer autoregressive sequencer (layer_sequencer)
 //
-// Host Protocol (over 3 Mbps UART):
-//   - Host sends 16 bytes of INT8 activation beat + 2-byte weight row address
-//   - FPGA executes 8 beats (128-dim dot product) in BRAM, measures exact
-//     hardware clock cycles, requantizes to INT8, and streams back:
-//       [INT8_result (1B), cycle_count[15:8] (1B), cycle_count[7:0] (1B)]
+// Host UART Protocol (3 Mbps, 8N1):
+//   Host -> FPGA (3 bytes):
+//     [0] in_token_id[8] (bit 0 only)
+//     [1] in_token_id[7:0]
+//     [2] cur_pos[7:0]
+//   FPGA -> Host (6 bytes):
+//     [0] {7'b0, out_token_id[8]}
+//     [1] out_token_id[7:0]
+//     [2..5] total_cycles[31:0] (big-endian 32-bit hardware cycle counter)
 // ============================================================================
 
 `timescale 1ns / 1ps
 
 module minitaalas_top #(
-    parameter string WEIGHT_FILE = "blocks_0_wq.mem"
+    parameter int    CLK_FREQ     = 100_000_000,
+    parameter int    BAUD_RATE    = 3_000_000,
+    parameter string WEIGHT_FILE  = "",
+    parameter string TOK_EMB_FILE = "",
+    parameter string POS_EMB_FILE = ""
 ) (
     input  logic       clk,          // 100 MHz Arty A7 oscillator (E3)
     input  logic       btn_rst,      // Active-high reset button BTN0 (D9)
@@ -27,7 +42,7 @@ module minitaalas_top #(
     wire rst_n = ~btn_rst;
 
     // ------------------------------------------------------------------------
-    // 1. High-Speed UART Transceiver (3 Mbps)
+    // 1. High-Speed UART Transceiver
     // ------------------------------------------------------------------------
     logic       rx_valid;
     logic [7:0] rx_data;
@@ -36,8 +51,8 @@ module minitaalas_top #(
     logic [7:0] tx_data;
 
     uart_rx_tx #(
-        .CLK_FREQ  (100_000_000),
-        .BAUD_RATE (3_000_000)
+        .CLK_FREQ  (CLK_FREQ),
+        .BAUD_RATE (BAUD_RATE)
     ) u_uart (
         .clk      (clk),
         .rst_n    (rst_n),
@@ -51,22 +66,52 @@ module minitaalas_top #(
     );
 
     // ------------------------------------------------------------------------
-    // 2. On-Chip Ternary Weight BRAM ROM (4096 x 32-bit = 65,536 weights)
+    // 2. Unified Weight BRAM + Token/Pos Embedding BRAMs
     // ------------------------------------------------------------------------
-    logic        rom_en;
-    logic [11:0] rom_addr;
-    logic [31:0] rom_dout;
+    logic        wrom_en;
+    logic [15:0] wrom_addr;
+    logic [31:0] wrom_dout;
 
     weight_rom #(
-        .ADDR_WIDTH (12),
+        .ADDR_WIDTH (16),
         .DATA_WIDTH (32),
-        .DEPTH      (4096),
+        .DEPTH      (40960),
         .INIT_FILE  (WEIGHT_FILE)
-    ) u_wrom (
+    ) u_wrom_unified (
         .clk  (clk),
-        .en   (rom_en),
-        .addr (rom_addr),
-        .dout (rom_dout)
+        .en   (wrom_en),
+        .addr (wrom_addr),
+        .dout (wrom_dout)
+    );
+
+    logic        emb_re;
+    logic [15:0] tok_emb_addr;
+    logic [7:0]  tok_emb_dout_u;
+    logic [14:0] pos_emb_addr;
+    logic [7:0]  pos_emb_dout_u;
+
+    weight_rom #(
+        .ADDR_WIDTH (16),
+        .DATA_WIDTH (8),
+        .DEPTH      (65536),
+        .INIT_FILE  (TOK_EMB_FILE)
+    ) u_tok_emb (
+        .clk  (clk),
+        .en   (emb_re),
+        .addr (tok_emb_addr),
+        .dout (tok_emb_dout_u)
+    );
+
+    weight_rom #(
+        .ADDR_WIDTH (15),
+        .DATA_WIDTH (8),
+        .DEPTH      (32768),
+        .INIT_FILE  (POS_EMB_FILE)
+    ) u_pos_emb (
+        .clk  (clk),
+        .en   (emb_re),
+        .addr (pos_emb_addr),
+        .dout (pos_emb_dout_u)
     );
 
     // ------------------------------------------------------------------------
@@ -101,187 +146,321 @@ module minitaalas_top #(
     );
 
     // ------------------------------------------------------------------------
-    // 4. Hardware Requantization & ReLU^2 Pipeline
+    // 4. Fused SubLN RMSNorm + Dynamic INT8 Quantizer
     // ------------------------------------------------------------------------
-    logic               pp_out_valid;
-    logic               pp_out_ready;
-    logic signed [7:0]  pp_out_data;
+    logic               norm_mode_384;
+    logic               norm_s_valid;
+    logic               norm_s_ready;
+    logic signed [15:0] norm_s_data;
+    logic               norm_m_valid;
+    logic               norm_m_ready;
+    logic signed [7:0]  norm_m_data;
+    logic               norm_m_last;
 
-    post_proc_requant #(
-        .ACC_WIDTH   (24),
-        .SCALE_WIDTH (16),
-        .OUT_WIDTH   (8)
-    ) u_post (
+    rmsnorm_quant #(
+        .MAX_LEN   (384),
+        .IN_WIDTH  (16),
+        .OUT_WIDTH (8)
+    ) u_rmsnorm (
         .clk           (clk),
         .rst_n         (rst_n),
-        .use_relu_sq   (1'b0),
-        .quant_scale   (16'd512), // 1.0x in Q7.9 / scaled shift
-        .quant_shift   (5'd9),
-        .s_axis_tvalid (mac_out_valid),
-        .s_axis_tready (mac_out_ready),
-        .s_axis_tdata  (mac_out_data),
-        .s_axis_bias   (24'sd0),
-        .m_axis_tvalid (pp_out_valid),
-        .m_axis_tready (pp_out_ready),
-        .m_axis_tdata  (pp_out_data)
+        .mode_ffn_384  (norm_mode_384),
+        .s_axis_tvalid (norm_s_valid),
+        .s_axis_tready (norm_s_ready),
+        .s_axis_tdata  (norm_s_data),
+        .m_axis_tvalid (norm_m_valid),
+        .m_axis_tready (norm_m_ready),
+        .m_axis_tdata  (norm_m_data),
+        .m_axis_tlast  (norm_m_last)
     );
 
     // ------------------------------------------------------------------------
-    // 5. Control FSM + Hardware Cycle Counter
+    // 5. GQA Attention Engine + 128 KB On-Chip KV Cache
     // ------------------------------------------------------------------------
-    typedef enum logic [2:0] {
-        ST_RECV_HDR,
-        ST_RECV_ACT,
-        ST_FETCH_WGT,
-        ST_EXEC_BEAT,
-        ST_WAIT_RES,
-        ST_SEND_RES
-    } state_t;
+    logic               gqa_start;
+    logic [1:0]         gqa_layer_idx;
+    logic [7:0]         gqa_cur_pos;
+    logic               gqa_done;
+    logic [6:0]         gqa_q_rd_addr;
+    logic signed [7:0]  gqa_q_rd_data;
+    logic               gqa_out_we;
+    logic [6:0]         gqa_out_wr_addr;
+    logic signed [7:0]  gqa_out_wr_data;
 
-    state_t       state;
-    logic [7:0]   act_buf [0:127];
-    logic [6:0]   rx_byte_cnt;
-    logic [11:0]  base_wgt_addr;
-    logic [2:0]   beat_idx;
-    logic [15:0]  cycle_counter;
-    logic [15:0]  latched_cycles;
-    logic [7:0]   latched_result;
-    logic [1:0]   tx_byte_idx;
-    logic [25:0]  heartbeat;
+    logic               kv_we;
+    logic [1:0]         kv_wr_layer;
+    logic [7:0]         kv_wr_pos;
+    logic               kv_wr_head;
+    logic [4:0]         kv_wr_dim;
+    logic signed [7:0]  kv_wr_k_data;
+    logic signed [7:0]  kv_wr_v_data;
 
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) heartbeat <= '0;
-        else        heartbeat <= heartbeat + 1'b1;
-    end
+    logic               kv_re;
+    logic [1:0]         kv_rd_layer;
+    logic [7:0]         kv_rd_pos;
+    logic               kv_rd_head;
+    logic [4:0]         kv_rd_dim;
+    logic signed [7:0]  kv_rd_k_data;
+    logic signed [7:0]  kv_rd_v_data;
 
-    // Pack 16 INT8 activations from buffer for current beat
-    always_comb begin
-        for (int i = 0; i < 16; i++) begin
-            mac_act_bus[i*8 +: 8] = act_buf[{beat_idx, 4'd0} + 7'(i)];
-        end
-    end
+    gqa_kv_cache #(
+        .N_LAYERS    (4),
+        .MAX_SEQ_LEN (256),
+        .N_KV_HEADS  (2),
+        .HEAD_DIM    (32),
+        .DATA_WIDTH  (8)
+    ) u_kv_cache (
+        .clk       (clk),
+        .we        (kv_we),
+        .wr_layer  (kv_wr_layer),
+        .wr_pos    (kv_wr_pos),
+        .wr_head   (kv_wr_head),
+        .wr_dim    (kv_wr_dim),
+        .wr_k_data (kv_wr_k_data),
+        .wr_v_data (kv_wr_v_data),
+        .re        (kv_re),
+        .rd_layer  (kv_rd_layer),
+        .rd_pos    (kv_rd_pos),
+        .rd_head   (kv_rd_head),
+        .rd_dim    (kv_rd_dim),
+        .rd_k_data (kv_rd_k_data),
+        .rd_v_data (kv_rd_v_data)
+    );
 
-    assign mac_wgt_bus = rom_dout;
+    gqa_attention #(
+        .N_LAYERS    (4),
+        .MAX_SEQ_LEN (256),
+        .N_Q_HEADS   (4),
+        .N_KV_HEADS  (2),
+        .HEAD_DIM    (32),
+        .DATA_WIDTH  (8)
+    ) u_gqa (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .start        (gqa_start),
+        .layer_idx    (gqa_layer_idx),
+        .cur_pos      (gqa_cur_pos),
+        .done         (gqa_done),
+        .q_rd_addr    (gqa_q_rd_addr),
+        .q_rd_data    (gqa_q_rd_data),
+        .kv_re        (kv_re),
+        .kv_rd_layer  (kv_rd_layer),
+        .kv_rd_pos    (kv_rd_pos),
+        .kv_rd_head   (kv_rd_head),
+        .kv_rd_dim    (kv_rd_dim),
+        .kv_rd_k_data (kv_rd_k_data),
+        .kv_rd_v_data (kv_rd_v_data),
+        .out_we       (gqa_out_we),
+        .out_wr_addr  (gqa_out_wr_addr),
+        .out_wr_data  (gqa_out_wr_data)
+    );
+
+    // ------------------------------------------------------------------------
+    // 6. Streaming 512-Logit Argmax Unit
+    // ------------------------------------------------------------------------
+    logic               argmax_s_valid;
+    logic               argmax_s_first;
+    logic               argmax_s_last;
+    logic signed [23:0] argmax_s_logit;
+    logic               argmax_m_valid;
+    logic [8:0]         argmax_m_token_id;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic signed [23:0] argmax_m_max_logit;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    argmax_unit #(
+        .VOCAB_SIZE  (512),
+        .LOGIT_WIDTH (24)
+    ) u_argmax (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .s_valid     (argmax_s_valid),
+        .s_first     (argmax_s_first),
+        .s_last      (argmax_s_last),
+        .s_logit     (argmax_s_logit),
+        .m_valid     (argmax_m_valid),
+        .m_token_id  (argmax_m_token_id),
+        .m_max_logit (argmax_m_max_logit)
+    );
+
+    // ------------------------------------------------------------------------
+    // 7. Master 4-Layer Autoregressive Sequencer
+    // ------------------------------------------------------------------------
+    logic        seq_start;
+    logic [8:0]  seq_in_token;
+    logic [7:0]  seq_cur_pos;
+    logic        seq_done;
+    logic [8:0]  seq_out_token;
+    logic [31:0] seq_total_cycles;
+
+    layer_sequencer #(
+        .N_LAYERS    (4),
+        .D_MODEL     (128),
+        .FFN_DIM     (384),
+        .VOCAB_SIZE  (512),
+        .MAX_SEQ_LEN (256)
+    ) u_seq (
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .start_token       (seq_start),
+        .in_token_id       (seq_in_token),
+        .cur_pos           (seq_cur_pos),
+        .token_done        (seq_done),
+        .out_token_id      (seq_out_token),
+        .total_cycles      (seq_total_cycles),
+        .emb_re            (emb_re),
+        .tok_emb_addr      (tok_emb_addr),
+        .tok_emb_dout      ($signed(tok_emb_dout_u)),
+        .pos_emb_addr      (pos_emb_addr),
+        .pos_emb_dout      ($signed(pos_emb_dout_u)),
+        .wrom_en           (wrom_en),
+        .wrom_addr         (wrom_addr),
+        .wrom_dout         (wrom_dout),
+        .mac_clear         (mac_clear),
+        .mac_last          (mac_last),
+        .mac_in_valid      (mac_in_valid),
+        .mac_in_ready      (mac_in_ready),
+        .mac_act_bus       (mac_act_bus),
+        .mac_wgt_bus       (mac_wgt_bus),
+        .mac_out_valid     (mac_out_valid),
+        .mac_out_ready     (mac_out_ready),
+        .mac_out_data      (mac_out_data),
+        .norm_mode_384     (norm_mode_384),
+        .norm_s_valid      (norm_s_valid),
+        .norm_s_ready      (norm_s_ready),
+        .norm_s_data       (norm_s_data),
+        .norm_m_valid      (norm_m_valid),
+        .norm_m_ready      (norm_m_ready),
+        .norm_m_data       (norm_m_data),
+        .norm_m_last       (norm_m_last),
+        .gqa_start         (gqa_start),
+        .gqa_layer_idx     (gqa_layer_idx),
+        .gqa_cur_pos       (gqa_cur_pos),
+        .gqa_done          (gqa_done),
+        .gqa_q_rd_addr     (gqa_q_rd_addr),
+        .gqa_q_rd_data     (gqa_q_rd_data),
+        .gqa_out_we        (gqa_out_we),
+        .gqa_out_wr_addr   (gqa_out_wr_addr),
+        .gqa_out_wr_data   (gqa_out_wr_data),
+        .kv_we             (kv_we),
+        .kv_wr_layer       (kv_wr_layer),
+        .kv_wr_pos         (kv_wr_pos),
+        .kv_wr_head        (kv_wr_head),
+        .kv_wr_dim         (kv_wr_dim),
+        .kv_wr_k_data      (kv_wr_k_data),
+        .kv_wr_v_data      (kv_wr_v_data),
+        .argmax_s_valid    (argmax_s_valid),
+        .argmax_s_first    (argmax_s_first),
+        .argmax_s_last     (argmax_s_last),
+        .argmax_s_logit    (argmax_s_logit),
+        .argmax_m_valid    (argmax_m_valid),
+        .argmax_m_token_id (argmax_m_token_id)
+    );
+
+    // ------------------------------------------------------------------------
+    // 8. Host UART Bridge FSM (3-byte RX -> 4-Layer Inference -> 6-byte TX)
+    // ------------------------------------------------------------------------
+    typedef enum logic [1:0] {
+        H_RECV,
+        H_RUN,
+        H_SEND
+    } host_state_t;
+
+    host_state_t h_state;
+    logic [1:0]  rx_idx;
+    logic [2:0]  tx_idx;
+    logic [8:0]  latched_out_tok;
+    logic [31:0] latched_cycles;
+    logic [25:0] heartbeat;
+    logic        rx_toggle;
+    logic        done_toggle;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state          <= ST_RECV_HDR;
-            rx_byte_cnt    <= '0;
-            base_wgt_addr  <= '0;
-            beat_idx       <= '0;
-            rom_en         <= 1'b0;
-            rom_addr       <= '0;
-            mac_in_valid   <= 1'b0;
-            mac_clear      <= 1'b0;
-            mac_last       <= 1'b0;
-            pp_out_ready   <= 1'b0;
-            tx_valid       <= 1'b0;
-            tx_data        <= '0;
-            tx_byte_idx    <= '0;
-            cycle_counter  <= '0;
-            latched_cycles <= '0;
-            latched_result <= '0;
+            h_state         <= H_RECV;
+            rx_idx          <= 2'd0;
+            tx_idx          <= 3'd0;
+            seq_start       <= 1'b0;
+            seq_in_token    <= 9'd0;
+            seq_cur_pos     <= 8'd0;
+            latched_out_tok <= 9'd0;
+            latched_cycles  <= 32'd0;
+            tx_valid        <= 1'b0;
+            tx_data         <= 8'd0;
+            heartbeat       <= 26'd0;
+            rx_toggle       <= 1'b0;
+            done_toggle     <= 1'b0;
         end else begin
-            rom_en       <= 1'b0;
-            mac_in_valid <= 1'b0;
-            tx_valid     <= 1'b0;
+            heartbeat <= heartbeat + 1'b1;
+            seq_start <= 1'b0;
+            tx_valid  <= 1'b0;
 
-            case (state)
-                // Receive 2-byte weight row base address
-                ST_RECV_HDR: begin
+            if (rx_valid) begin
+                rx_toggle <= ~rx_toggle;
+            end
+
+            case (h_state)
+                H_RECV: begin
                     if (rx_valid) begin
-                        if (rx_byte_cnt == 7'd0) begin
-                            base_wgt_addr[11:8] <= rx_data[3:0];
-                            rx_byte_cnt         <= 7'd1;
-                        end else begin
-                            base_wgt_addr[7:0]  <= rx_data;
-                            rx_byte_cnt         <= 7'd0;
-                            state               <= ST_RECV_ACT;
-                        end
+                        case (rx_idx)
+                            2'd0: begin
+                                seq_in_token[8] <= rx_data[0];
+                                rx_idx          <= 2'd1;
+                            end
+                            2'd1: begin
+                                seq_in_token[7:0] <= rx_data;
+                                rx_idx            <= 2'd2;
+                            end
+                            2'd2: begin
+                                seq_cur_pos <= rx_data;
+                                rx_idx      <= 2'd0;
+                                seq_start   <= 1'b1;
+                                h_state     <= H_RUN;
+                            end
+                            default: rx_idx <= 2'd0;
+                        endcase
                     end
                 end
 
-                // Receive 128 bytes of INT8 activation vector
-                ST_RECV_ACT: begin
-                    if (rx_valid) begin
-                        act_buf[rx_byte_cnt] <= rx_data;
-                        if (rx_byte_cnt == 7'd127) begin
-                            rx_byte_cnt   <= '0;
-                            beat_idx      <= '0;
-                            cycle_counter <= '0;
-                            rom_en        <= 1'b1;
-                            rom_addr      <= base_wgt_addr;
-                            state         <= ST_FETCH_WGT;
-                        end else begin
-                            rx_byte_cnt <= rx_byte_cnt + 1'b1;
-                        end
+                H_RUN: begin
+                    if (seq_done) begin
+                        latched_out_tok <= seq_out_token;
+                        latched_cycles  <= seq_total_cycles;
+                        done_toggle     <= ~done_toggle;
+                        tx_idx          <= 3'd0;
+                        h_state         <= H_SEND;
                     end
                 end
 
-                // 1-cycle BRAM read latency
-                ST_FETCH_WGT: begin
-                    cycle_counter <= cycle_counter + 1'b1;
-                    state         <= ST_EXEC_BEAT;
-                end
-
-                // Feed 16-lane ternary MAC
-                ST_EXEC_BEAT: begin
-                    cycle_counter <= cycle_counter + 1'b1;
-                    mac_in_valid  <= 1'b1;
-                    mac_clear     <= (beat_idx == 3'd0);
-                    mac_last      <= (beat_idx == 3'd7);
-
-                    if (mac_in_ready) begin
-                        if (beat_idx == 3'd7) begin
-                            pp_out_ready <= 1'b1;
-                            state        <= ST_WAIT_RES;
-                        end else begin
-                            beat_idx <= beat_idx + 1'b1;
-                            rom_en   <= 1'b1;
-                            rom_addr <= base_wgt_addr + 12'(beat_idx) + 12'd1;
-                            state    <= ST_FETCH_WGT;
-                        end
-                    end
-                end
-
-                // Wait for post-processing pipeline result
-                ST_WAIT_RES: begin
-                    cycle_counter <= cycle_counter + 1'b1;
-                    if (pp_out_valid) begin
-                        latched_result <= pp_out_data;
-                        latched_cycles <= cycle_counter;
-                        pp_out_ready   <= 1'b0;
-                        tx_byte_idx    <= 2'd0;
-                        state          <= ST_SEND_RES;
-                    end
-                end
-
-                // Stream back [INT8_result, cycles_hi, cycles_lo] over 3 Mbps UART
-                ST_SEND_RES: begin
+                H_SEND: begin
                     if (tx_ready && !tx_valid) begin
                         tx_valid <= 1'b1;
-                        case (tx_byte_idx)
-                            2'd0: tx_data <= latched_result;
-                            2'd1: tx_data <= latched_cycles[15:8];
-                            2'd2: tx_data <= latched_cycles[7:0];
+                        case (tx_idx)
+                            3'd0: tx_data <= {7'd0, latched_out_tok[8]};
+                            3'd1: tx_data <= latched_out_tok[7:0];
+                            3'd2: tx_data <= latched_cycles[31:24];
+                            3'd3: tx_data <= latched_cycles[23:16];
+                            3'd4: tx_data <= latched_cycles[15:8];
+                            3'd5: tx_data <= latched_cycles[7:0];
                             default: tx_data <= 8'h00;
                         endcase
 
-                        if (tx_byte_idx == 2'd2) begin
-                            state <= ST_RECV_HDR;
+                        if (tx_idx == 3'd5) begin
+                            h_state <= H_RECV;
                         end else begin
-                            tx_byte_idx <= tx_byte_idx + 1'b1;
+                            tx_idx <= tx_idx + 1'b1;
                         end
                     end
                 end
 
-                default: state <= ST_RECV_HDR;
+                default: h_state <= H_RECV;
             endcase
         end
     end
 
-    // LED[0]: heartbeat, LED[1..3]: current FSM state
-    assign led[0]   = heartbeat[25];
-    assign led[3:1] = state;
+    assign led[0] = heartbeat[25];
+    assign led[1] = (h_state == H_RUN);
+    assign led[2] = rx_toggle;
+    assign led[3] = done_toggle;
 
 endmodule

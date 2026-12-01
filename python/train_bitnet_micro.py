@@ -1,3 +1,4 @@
+import argparse
 import math
 import os
 import torch
@@ -13,7 +14,6 @@ def weight_quant_ternary(w: torch.Tensor):
     scale = 1.0 / w.abs().mean().clamp(min=1e-5)
     w_scaled = w * scale
     w_q = w_scaled.round().clamp(-1, 1)
-    # Straight-Through Estimator (STE)
     w_ste = w + (w_q / scale - w).detach()
     return w_ste, w_q.to(torch.int8), (1.0 / scale)
 
@@ -77,7 +77,6 @@ class MicroBitBlock(nn.Module):
         k = self.wk(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        # Grouped-Query Attention (GQA) KV repeat
         k = k.repeat_interleave(self.rep, dim=1)
         v = v.repeat_interleave(self.rep, dim=1)
 
@@ -113,36 +112,154 @@ class MicroBitLlama(nn.Module):
 
 
 # ==========================================
-# 3. Export Ternary Weights to Vivado .mem
+# 3. Unified Contiguous BRAM Exporter
 # ==========================================
+def pack_bitlinear_words(module: BitLinear) -> list[str]:
+    """Pack 16 ternary weights {-1,0,+1} into 32-bit hex words."""
+    code_map = {1: 0b01, 0: 0b00, -1: 0b11}
+    _, w_q, _ = weight_quant_ternary(module.weight.data.cpu())
+    w_flat = w_q.flatten().tolist()
+    words = []
+    for i in range(0, len(w_flat), 16):
+        word = 0
+        for bit_idx, val in enumerate(w_flat[i : i + 16]):
+            word |= code_map[int(val)] << (bit_idx * 2)
+        words.append(f"{word:08x}")
+    return words
+
+
+def export_int8_table(tensor: torch.Tensor, path: str):
+    """Quantize FP32 embedding matrix symmetrically to INT8 and write 1 byte/line hex."""
+    t = tensor.detach().cpu()
+    scale = 127.0 / t.abs().max().clamp(min=1e-5)
+    q = (t * scale).round().clamp(-127, 127).to(torch.int8).flatten().tolist()
+    with open(path, "w") as f:
+        for val in q:
+            f.write(f"{val & 0xFF:02x}\n")
+
+
 def export_to_mem(model: MicroBitLlama, out_dir="rtl_weights"):
     os.makedirs(out_dir, exist_ok=True)
-    # 2-bit encoding: +1 -> 01 (1), 0 -> 00 (0), -1 -> 11 (3)
-    code_map = {1: 0b01, 0: 0b00, -1: 0b11}
 
-    total_bits = 0
-    for name, module in model.named_modules():
-        if isinstance(module, BitLinear):
-            _, w_q, _ = weight_quant_ternary(module.weight.data)
-            w_flat = w_q.flatten().tolist()
-            # Pack 16 ternary weights (32 bits) per BRAM word
-            words = []
-            for i in range(0, len(w_flat), 16):
-                word = 0
-                for bit_idx, val in enumerate(w_flat[i : i + 16]):
-                    word |= code_map[int(val)] << (bit_idx * 2)
-                words.append(f"{word:08x}")
+    # 1. Unified contiguous weight ROM matching layer_sequencer.sv offset map:
+    #    Per layer: wq(1024), wk(512), wv(512), wo(1024), w_up(3072), w_down(3072) = 9,216 words
+    #    4 layers = 36,864 words + lm_head(4,096 words) = 40,960 words (160 KB)
+    unified_words = []
+    for blk in model.blocks:
+        for proj in (blk.wq, blk.wk, blk.wv, blk.wo, blk.w_up, blk.w_down):
+            unified_words.extend(pack_bitlinear_words(proj))
+    unified_words.extend(pack_bitlinear_words(model.lm_head))
 
-            fname = os.path.join(out_dir, f"{name.replace('.', '_')}.mem")
-            with open(fname, "w") as f:
-                f.write("\n".join(words) + "\n")
-            total_bits += len(words) * 32
+    assert len(unified_words) == 40960, f"Expected 40960 words, got {len(unified_words)}"
+    unified_path = os.path.join(out_dir, "weights_unified.mem")
+    with open(unified_path, "w") as f:
+        f.write("\n".join(unified_words) + "\n")
 
-    print(f"Exported ternary weights to '{out_dir}/' | Total BRAM footprint: {total_bits / 8 / 1024:.1f} KB")
+    # 2. Token (64 KB) & Positional (32 KB) INT8 Embedding ROMs
+    tok_path = os.path.join(out_dir, "tok_emb.mem")
+    pos_path = os.path.join(out_dir, "pos_emb.mem")
+    export_int8_table(model.tok_emb.weight, tok_path)
+    export_int8_table(model.pos_emb.weight, pos_path)
+
+    print(f"Exported unified weights -> {unified_path} ({len(unified_words)} words, {len(unified_words)*4/1024:.1f} KB)")
+    print(f"Exported token emb       -> {tok_path} (64.0 KB)")
+    print(f"Exported pos emb         -> {pos_path} (32.0 KB)")
+
+
+# ==========================================
+# 4. TinyStories BPE + QAT Training Loop
+# ==========================================
+def train_tinystories(model: MicroBitLlama, out_dir: str, max_stories: int, steps: int, batch_size: int, seq_len: int, lr: float):
+    from datasets import load_dataset
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+    os.makedirs(out_dir, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Training BitNet b1.58 Micro-Llama on {device} using roneneldan/TinyStories...")
+
+    ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
+    stories = []
+    for i, row in enumerate(ds):
+        stories.append(row["text"])
+        if i + 1 >= max_stories:
+            break
+    print(f"Loaded {len(stories):,} stories.")
+
+    # Train 512-token Byte-Level BPE tokenizer
+    tok_json = os.path.join(out_dir, "tokenizer.json")
+    tokenizer = Tokenizer(models.BPE())
+    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=512, special_tokens=["<|endoftext|>"])
+    tokenizer.train_from_iterator(stories, trainer=trainer)
+    tokenizer.save(tok_json)
+    print(f"Saved 512-vocab BPE tokenizer -> {tok_json}")
+
+    eos_id = tokenizer.token_to_id("<|endoftext|>")
+    all_ids = []
+    for s in stories:
+        all_ids.extend(tokenizer.encode(s).ids)
+        all_ids.append(eos_id)
+    data = torch.tensor(all_ids, dtype=torch.long)
+    print(f"Total training tokens: {len(data):,}")
+
+    model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps)
+
+    model.train()
+    for step in range(1, steps + 1):
+        ix = torch.randint(0, len(data) - seq_len - 1, (batch_size,))
+        x = torch.stack([data[i : i + seq_len] for i in ix]).to(device)
+        y = torch.stack([data[i + 1 : i + seq_len + 1] for i in ix]).to(device)
+
+        logits = model(x)
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
+
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+
+        if step % 100 == 0 or step == 1:
+            print(f"Step {step:4d}/{steps} | Loss: {loss.item():.4f} | LR: {scheduler.get_last_lr()[0]:.6f}")
+
+    ckpt_path = os.path.join(out_dir, "minitaalas_qat.pt")
+    torch.save(model.state_dict(), ckpt_path)
+    print(f"Saved PyTorch checkpoint -> {ckpt_path}")
+
+    # Quick greedy sample
+    model.eval()
+    prompt = "Once upon a time"
+    ids = tokenizer.encode(prompt).ids
+    ctx = torch.tensor([ids], dtype=torch.long, device=device)
+    with torch.no_grad():
+        for _ in range(48):
+            logits = model(ctx[:, -256:])
+            next_id = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+            ctx = torch.cat([ctx, next_id], dim=1)
+    print("\n=== Sample Generation ===")
+    print(tokenizer.decode(ctx[0].tolist()))
+    print("=========================\n")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--train", action="store_true", help="Run TinyStories QAT training before exporting .mem files")
+    parser.add_argument("--out-dir", default="rtl_weights")
+    parser.add_argument("--max-stories", type=int, default=20000)
+    parser.add_argument("--steps", type=int, default=1500)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--seq-len", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=3e-3)
+    args = parser.parse_args()
+
     model = MicroBitLlama()
     params = sum(p.numel() for p in model.parameters())
     print(f"Total Parameters: {params:,}")
-    export_to_mem(model)
+
+    if args.train:
+        train_tinystories(model, args.out_dir, args.max_stories, args.steps, args.batch_size, args.seq_len, args.lr)
+
+    export_to_mem(model, out_dir=args.out_dir)

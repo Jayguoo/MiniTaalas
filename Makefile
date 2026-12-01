@@ -19,9 +19,9 @@ EXTRA_ARGS += --Wall --trace
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: lint sim-argmax
+.PHONY: lint sim-argmax sim-e2e
 lint:
-	verilator --lint-only -Wall -Irtl \
+	verilator --lint-only -Wall -Irtl --top-module minitaalas_top \
 		rtl/bitlinear_mac16.sv \
 		rtl/weight_rom.sv \
 		rtl/post_proc_requant.sv \
@@ -30,7 +30,11 @@ lint:
 		rtl/gqa_attention.sv \
 		rtl/argmax_unit.sv \
 		rtl/layer_sequencer.sv \
-		rtl/uart_rx_tx.sv
+		rtl/uart_rx_tx.sv \
+		rtl/minitaalas_top.sv
 
 sim-argmax:
 	$(MAKE) TOPLEVEL=argmax_unit MODULE=test_argmax_unit
+
+sim-e2e:
+	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="--Wall -GBAUD_RATE=10000000"
