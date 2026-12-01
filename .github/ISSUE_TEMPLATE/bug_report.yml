@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report an RTL simulation failure, Vivado synthesis/timing issue, or Python script bug.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - SystemVerilog RTL
+        - cocotb / Verilator Simulation
+        - AMD Vivado / Arty A7-100T Hardware
+        - PyTorch Training / Exporter
+        - Host UART Runtime
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug, expected behavior, and observed output.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Waveform / Timing Report
+      render: shell

@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Simulation & cocotb / Verilator
+sim_build/
+results.xml
+*.vcd
+*.fst
+*.ghw
+obj_dir/
+
+# Generated model weights & checkpoints
+rtl_weights/
+*.pt
+*.pth
+*.bin
+
+# AMD Vivado build artifacts
+*.jou
+*.log
+*.str
+*.dcp
+*.bit
+*.bin
+*.ltx
+.Xil/
+vivado_project/
+*.cache/
+*.hw/
+*.ip_user_files/
+*.runs/
+*.sim/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,17 @@
+name: Feature / Architecture Enhancement
+description: Propose a microarchitectural optimization, new RTL module, or training improvement.
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What capability or optimization should be added?
+    validations:
+      required: true
+  - type: textarea
+    id: hardware_impact
+    attributes:
+      label: Expected Hardware Impact (BRAM / LUT / DSP / Timing)
+      description: Estimate impact on XC7A100T resources (607.5 KB BRAM, 240 DSPs, 100 MHz clock).
