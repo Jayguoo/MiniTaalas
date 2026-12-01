@@ -38,9 +38,23 @@ async def uart_recv_byte(dut, clks_per_bit: int) -> int:
     return val
 
 
+async def run_token(dut, in_token: int, cur_pos: int, clks_per_bit: int):
+    await uart_send_byte(dut, (in_token >> 8) & 1, clks_per_bit)
+    await uart_send_byte(dut, in_token & 0xFF, clks_per_bit)
+    await uart_send_byte(dut, cur_pos & 0xFF, clks_per_bit)
+
+    resp = []
+    for _ in range(6):
+        resp.append(await uart_recv_byte(dut, clks_per_bit))
+
+    out_token = ((resp[0] & 0x01) << 8) | resp[1]
+    hw_cycles = (resp[2] << 24) | (resp[3] << 16) | (resp[4] << 8) | resp[5]
+    return out_token, hw_cycles
+
+
 @cocotb.test()
-async def test_full_4layer_token_pass(dut):
-    """End-to-end 4-layer BitNet Micro-Llama pass through UART -> Sequencer -> Argmax -> UART."""
+async def test_full_4layer_multi_token_pass(dut):
+    """End-to-end 4-layer 64-lane BitNet Micro-Llama pass across 2 consecutive tokens."""
     cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
 
     clks_per_bit = 10  # Matches Makefile sim-e2e override: BAUD_RATE=10_000_000 @ 100 MHz
@@ -53,22 +67,16 @@ async def test_full_4layer_token_pass(dut):
     for _ in range(5):
         await RisingEdge(dut.clk)
 
-    # Send token_id = 42 at cur_pos = 0
-    in_token = 42
-    cur_pos = 0
-    await uart_send_byte(dut, (in_token >> 8) & 1, clks_per_bit)
-    await uart_send_byte(dut, in_token & 0xFF, clks_per_bit)
-    await uart_send_byte(dut, cur_pos, clks_per_bit)
+    # Token 0 (pos = 0)
+    out0, cyc0 = await run_token(dut, in_token=42, cur_pos=0, clks_per_bit=clks_per_bit)
+    us0 = cyc0 / 100.0
+    dut._log.info(f"Token 0 (pos=0) -> out_token={out0}, hw_cycles={cyc0:,} ({us0:.1f} us @ 100 MHz, {1e6/us0:,.0f} tok/s)")
+    assert 0 <= out0 < 512, f"Invalid token 0 ID: {out0}"
+    assert cyc0 > 20_000, f"Unexpectedly low cycle count: {cyc0}"
 
-    # Receive 6-byte response: [out_tok_hi, out_tok_lo, cycles(4B)]
-    resp = []
-    for _ in range(6):
-        b = await uart_recv_byte(dut, clks_per_bit)
-        resp.append(b)
-
-    out_token = ((resp[0] & 0x01) << 8) | resp[1]
-    hw_cycles = (resp[2] << 24) | (resp[3] << 16) | (resp[4] << 8) | resp[5]
-
-    dut._log.info(f"E2E 4-Layer Pass Complete -> out_token={out_token}, hw_cycles={hw_cycles:,}")
-    assert 0 <= out_token < 512, f"Invalid token ID: {out_token}"
-    assert hw_cycles > 100_000, f"Unexpectedly low cycle count: {hw_cycles}"
+    # Token 1 (pos = 1, verifies KV cache growth + FSM clean reset to H_RECV)
+    out1, cyc1 = await run_token(dut, in_token=out0, cur_pos=1, clks_per_bit=clks_per_bit)
+    us1 = cyc1 / 100.0
+    dut._log.info(f"Token 1 (pos=1) -> out_token={out1}, hw_cycles={cyc1:,} ({us1:.1f} us @ 100 MHz, {1e6/us1:,.0f} tok/s)")
+    assert 0 <= out1 < 512, f"Invalid token 1 ID: {out1}"
+    assert cyc1 > cyc0, f"Expected pos=1 ({cyc1}) to take more cycles than pos=0 ({cyc0}) due to GQA KV sweep"

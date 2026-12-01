@@ -4,9 +4,10 @@
 //   Full 4-layer BitNet b1.58 Micro-Llama SoC top-level for Digilent Arty A7-100T.
 //   Integrates:
 //     - 3 Mbps USB-UART transceiver (uart_rx_tx)
-//     - Unified contiguous ternary weight BRAM (40,960 x 32-bit = 160 KB)
+//     - Unified 128-bit ternary weight BRAM (10,240 x 128-bit = 160 KB)
 //     - Token & Positional Embedding BRAMs (64 KB + 32 KB)
-//     - 16-lane multiplier-free ternary MAC engine (bitlinear_mac16)
+//     - Per-layer calibrated Q0.16 scale/shift LUT ROM (32 x 32-bit)
+//     - 4x parallel 16-lane ternary MAC engines (64 lanes total, 2-stage pipelined)
 //     - Fused SubLN RMSNorm + dynamic INT8 quantizer (rmsnorm_quant)
 //     - 4-layer GQA Attention + 128 KB KV Cache (gqa_attention + gqa_kv_cache)
 //     - Streaming 512-logit Argmax (argmax_unit)
@@ -30,7 +31,8 @@ module minitaalas_top #(
     parameter int    BAUD_RATE    = 3_000_000,
     parameter string WEIGHT_FILE  = "",
     parameter string TOK_EMB_FILE = "",
-    parameter string POS_EMB_FILE = ""
+    parameter string POS_EMB_FILE = "",
+    parameter string SCALES_FILE  = ""
 ) (
     input  logic       clk,          // 100 MHz Arty A7 oscillator (E3)
     input  logic       btn_rst,      // Active-high reset button BTN0 (D9)
@@ -66,16 +68,16 @@ module minitaalas_top #(
     );
 
     // ------------------------------------------------------------------------
-    // 2. Unified Weight BRAM + Token/Pos Embedding BRAMs
+    // 2. Unified 128-Bit Weight BRAM + Embeddings + Per-Layer Scale ROM
     // ------------------------------------------------------------------------
-    logic        wrom_en;
-    logic [15:0] wrom_addr;
-    logic [31:0] wrom_dout;
+    logic         wrom_en;
+    logic [13:0]  wrom_addr;
+    logic [127:0] wrom_dout;
 
     weight_rom #(
-        .ADDR_WIDTH (16),
-        .DATA_WIDTH (32),
-        .DEPTH      (40960),
+        .ADDR_WIDTH (14),
+        .DATA_WIDTH (128),
+        .DEPTH      (10240),
         .INIT_FILE  (WEIGHT_FILE)
     ) u_wrom_unified (
         .clk  (clk),
@@ -114,36 +116,65 @@ module minitaalas_top #(
         .dout (pos_emb_dout_u)
     );
 
+    // Per-layer scale ROM: default = {11'd0, shift=5'd16, scale=16'd4096} (= 1/16)
+    logic [4:0]  scale_addr;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [31:0] scale_dout;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    weight_rom #(
+        .ADDR_WIDTH  (5),
+        .DATA_WIDTH  (32),
+        .DEPTH       (32),
+        .INIT_FILE   (SCALES_FILE),
+        .DEFAULT_VAL (32'h0010_1000)
+    ) u_scales_rom (
+        .clk  (clk),
+        .en   (1'b1),
+        .addr (scale_addr),
+        .dout (scale_dout)
+    );
+
     // ------------------------------------------------------------------------
-    // 3. 16-Lane Multiplier-Free Ternary MAC Engine
+    // 3. 4x Parallel 16-Lane Multiplier-Free Ternary MAC Engines (64 Lanes)
     // ------------------------------------------------------------------------
     logic                mac_clear;
     logic                mac_last;
     logic                mac_in_valid;
-    logic                mac_in_ready;
+    logic [3:0]          mac_in_ready_vec;
     logic signed [127:0] mac_act_bus;
-    logic        [31:0]  mac_wgt_bus;
-    logic                mac_out_valid;
+    logic        [127:0] mac_wgt_bus;
+    logic [3:0]          mac_out_valid_vec;
     logic                mac_out_ready;
-    logic signed [23:0]  mac_out_data;
+    logic signed [95:0]  mac_out_data;
 
-    bitlinear_mac16 #(
-        .LANES     (16),
-        .ACT_WIDTH (8),
-        .ACC_WIDTH (24)
-    ) u_mac (
-        .clk           (clk),
-        .rst_n         (rst_n),
-        .clear_acc     (mac_clear),
-        .last_beat     (mac_last),
-        .s_axis_tvalid (mac_in_valid),
-        .s_axis_tready (mac_in_ready),
-        .s_axis_act    (mac_act_bus),
-        .s_axis_wgt    (mac_wgt_bus),
-        .m_axis_tvalid (mac_out_valid),
-        .m_axis_tready (mac_out_ready),
-        .m_axis_tdata  (mac_out_data)
-    );
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire mac_in_ready  = &mac_in_ready_vec;
+    wire mac_out_valid = &mac_out_valid_vec;
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    genvar g;
+    generate
+        for (g = 0; g < 4; g++) begin : gen_mac
+            bitlinear_mac16 #(
+                .LANES     (16),
+                .ACT_WIDTH (8),
+                .ACC_WIDTH (24)
+            ) u_mac (
+                .clk           (clk),
+                .rst_n         (rst_n),
+                .clear_acc     (mac_clear),
+                .last_beat     (mac_last),
+                .s_axis_tvalid (mac_in_valid),
+                .s_axis_tready (mac_in_ready_vec[g]),
+                .s_axis_act    (mac_act_bus),
+                .s_axis_wgt    (mac_wgt_bus[g*32 +: 32]),
+                .m_axis_tvalid (mac_out_valid_vec[g]),
+                .m_axis_tready (mac_out_ready),
+                .m_axis_tdata  (mac_out_data[g*24 +: 24])
+            );
+        end
+    endgenerate
 
     // ------------------------------------------------------------------------
     // 4. Fused SubLN RMSNorm + Dynamic INT8 Quantizer
@@ -316,6 +347,8 @@ module minitaalas_top #(
         .wrom_en           (wrom_en),
         .wrom_addr         (wrom_addr),
         .wrom_dout         (wrom_dout),
+        .scale_addr        (scale_addr),
+        .scale_cfg         (scale_dout[20:0]),
         .mac_clear         (mac_clear),
         .mac_last          (mac_last),
         .mac_in_valid      (mac_in_valid),

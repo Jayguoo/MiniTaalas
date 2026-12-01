@@ -112,20 +112,47 @@ class MicroBitLlama(nn.Module):
 
 
 # ==========================================
-# 3. Unified Contiguous BRAM Exporter
+# 3. Unified 128-Bit BRAM & Per-Layer Scale Exporter
 # ==========================================
-def pack_bitlinear_words(module: BitLinear) -> list[str]:
-    """Pack 16 ternary weights {-1,0,+1} into 32-bit hex words."""
+def pack_16_ternary(vals: list[int]) -> int:
     code_map = {1: 0b01, 0: 0b00, -1: 0b11}
-    _, w_q, _ = weight_quant_ternary(module.weight.data.cpu())
-    w_flat = w_q.flatten().tolist()
-    words = []
-    for i in range(0, len(w_flat), 16):
-        word = 0
-        for bit_idx, val in enumerate(w_flat[i : i + 16]):
-            word |= code_map[int(val)] << (bit_idx * 2)
-        words.append(f"{word:08x}")
-    return words
+    word = 0
+    for bit_idx, val in enumerate(vals):
+        word |= code_map[int(val)] << (bit_idx * 2)
+    return word
+
+
+def pack_bitlinear_128b(module: BitLinear) -> tuple[list[str], int]:
+    """
+    Pack ternary weights for 4x parallel bitlinear_mac16 engines (64 weights / 128-bit word).
+    Layout: row_group (4 rows) -> beat (16 cols) -> {row+3[31:0], row+2[31:0], row+1[31:0], row+0[31:0]}.
+    Also returns a packed 32-bit fixed-point scale word: {11'b0, shift[4:0], quant_scale[15:0]}.
+    """
+    _, w_q, w_scale = weight_quant_ternary(module.weight.data.cpu())
+    out_f, in_f = w_q.shape
+    assert out_f % 4 == 0 and in_f % 16 == 0, f"Shape {w_q.shape} not aligned to 4x16"
+
+    w_list = w_q.tolist()
+    words_128 = []
+    for r in range(0, out_f, 4):
+        for b in range(0, in_f, 16):
+            w0 = pack_16_ternary(w_list[r + 0][b : b + 16])
+            w1 = pack_16_ternary(w_list[r + 1][b : b + 16])
+            w2 = pack_16_ternary(w_list[r + 2][b : b + 16])
+            w3 = pack_16_ternary(w_list[r + 3][b : b + 16])
+            words_128.append(f"{w3:08x}{w2:08x}{w1:08x}{w0:08x}")
+
+    # Calibrate per-layer fixed-point (quant_scale, shift) to preserve dynamic range
+    eff_scale = max(float(w_scale), 1e-4)
+    shift = 16
+    while eff_scale * (1 << shift) < 4096 and shift < 24:
+        shift += 1
+    while eff_scale * (1 << shift) > 65535 and shift > 4:
+        shift -= 1
+    quant_scale = max(1, min(65535, int(round(eff_scale * (1 << shift)))))
+    scale_word = ((shift & 0x1F) << 16) | (quant_scale & 0xFFFF)
+
+    return words_128, scale_word
 
 
 def export_int8_table(tensor: torch.Tensor, path: str):
@@ -141,19 +168,32 @@ def export_int8_table(tensor: torch.Tensor, path: str):
 def export_to_mem(model: MicroBitLlama, out_dir="rtl_weights"):
     os.makedirs(out_dir, exist_ok=True)
 
-    # 1. Unified contiguous weight ROM matching layer_sequencer.sv offset map:
-    #    Per layer: wq(1024), wk(512), wv(512), wo(1024), w_up(3072), w_down(3072) = 9,216 words
-    #    4 layers = 36,864 words + lm_head(4,096 words) = 40,960 words (160 KB)
+    # 1. Unified 128-bit contiguous weight ROM matching layer_sequencer.sv offset map:
+    #    Per layer: wq(256), wk(128), wv(128), wo(256), w_up(768), w_down(768) = 2,304 words
+    #    4 layers = 9,216 words + lm_head(1,024 words) = 10,240 words (160 KB)
     unified_words = []
+    scale_words = []
     for blk in model.blocks:
         for proj in (blk.wq, blk.wk, blk.wv, blk.wo, blk.w_up, blk.w_down):
-            unified_words.extend(pack_bitlinear_words(proj))
-    unified_words.extend(pack_bitlinear_words(model.lm_head))
+            w128, sc = pack_bitlinear_128b(proj)
+            unified_words.extend(w128)
+            scale_words.append(sc)
 
-    assert len(unified_words) == 40960, f"Expected 40960 words, got {len(unified_words)}"
+    lm_w128, lm_sc = pack_bitlinear_128b(model.lm_head)
+    unified_words.extend(lm_w128)
+    scale_words.append(lm_sc)
+
+    assert len(unified_words) == 10240, f"Expected 10240 128-bit words, got {len(unified_words)}"
     unified_path = os.path.join(out_dir, "weights_unified.mem")
     with open(unified_path, "w") as f:
         f.write("\n".join(unified_words) + "\n")
+
+    # Pad scales ROM to 32 words (default 1/16 = 0x00101000)
+    while len(scale_words) < 32:
+        scale_words.append(0x00101000)
+    scales_path = os.path.join(out_dir, "scales.mem")
+    with open(scales_path, "w") as f:
+        f.write("\n".join(f"{w:08x}" for w in scale_words) + "\n")
 
     # 2. Token (64 KB) & Positional (32 KB) INT8 Embedding ROMs
     tok_path = os.path.join(out_dir, "tok_emb.mem")
@@ -161,9 +201,10 @@ def export_to_mem(model: MicroBitLlama, out_dir="rtl_weights"):
     export_int8_table(model.tok_emb.weight, tok_path)
     export_int8_table(model.pos_emb.weight, pos_path)
 
-    print(f"Exported unified weights -> {unified_path} ({len(unified_words)} words, {len(unified_words)*4/1024:.1f} KB)")
-    print(f"Exported token emb       -> {tok_path} (64.0 KB)")
-    print(f"Exported pos emb         -> {pos_path} (32.0 KB)")
+    print(f"Exported unified 128b weights -> {unified_path} ({len(unified_words)} words, {len(unified_words)*16/1024:.1f} KB)")
+    print(f"Exported per-layer scales     -> {scales_path} (25 active projections, 32 words)")
+    print(f"Exported token emb            -> {tok_path} (64.0 KB)")
+    print(f"Exported pos emb              -> {pos_path} (32.0 KB)")
 
 
 # ==========================================

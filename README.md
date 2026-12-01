@@ -2,15 +2,15 @@
 
 A hardwired **BitNet b1.58 Micro-Llama** inference engine written in SystemVerilog for the **Digilent Arty A7-100T** (`XC7A100TCSG324-1`) FPGA.
 
-Inspired by Taalas's hardwired silicon architecture, **MiniTaalas** bypasses external DDR3L bandwidth bottlenecks (~0.9 GB/s) by packing ternary weights (`-1, 0, +1`) directly into on-chip **Block RAM (BRAM)** and **LUT fabric**. Eliminating hardware multipliers for weight projections frees up Artix-7 logic and DSP slices for wide parallel dot-product lanes (`16x` ternary MACs per BRAM word read) and deterministic, microsecond-level token generation.
+Inspired by Taalas's hardwired silicon architecture, **MiniTaalas** bypasses external DDR3L bandwidth bottlenecks (~0.9 GB/s) by packing ternary weights (`-1, 0, +1`) directly into on-chip **Block RAM (BRAM)** and **LUT fabric**. Eliminating hardware multipliers for weight projections frees up Artix-7 logic for **64 parallel ternary MAC lanes** (`4x` pipelined `bitlinear_mac16` engines fed by a 128-bit unified weight BRAM) and deterministic, sub-millisecond token generation.
 
 ---
 
 ## Model & Quantization Specs
 
 - **Model:** 4-layer Micro-Llama (`d_model = 128`, `4` Query heads / `2` KV heads GQA, `ffn_dim = 384` with `ReLU²`, `SubLN` RMSNorm, `vocab_size = 512`, `max_seq_len = 256`)
-- **Quantization:** BitNet b1.58 ternary weights (`{-1, 0, +1}`) + per-token `INT8` activations
-- **Weight Encoding (2-bit per weight, 16 weights per 32-bit BRAM word):**
+- **Quantization:** BitNet b1.58 ternary weights (`{-1, 0, +1}`) + dynamic per-token `INT8` activations + per-layer calibrated `Q0.16` fixed-point scaling (`scales.mem`)
+- **Weight Encoding (2-bit per weight, 64 weights per 128-bit BRAM word):**
   - `2'b01` -> `+1` (add activation)
   - `2'b00` -> `0` (mask / zero)
   - `2'b11` -> `-1` (subtract activation)
@@ -19,14 +19,6 @@ Inspired by Taalas's hardwired silicon architecture, **MiniTaalas** bypasses ext
 ---
 
 ## System & Hardware Architecture
-
-### 1. Software / Hardware Partitioning
-
-- **Offline Training & Export (`python/train_bitnet_micro.py`):** Quantization-Aware Training (QAT) using Straight-Through Estimator (STE) for ternary `absmean` weights and per-token `absmax` `INT8` activations. Packs 16 ternary weights into 32-bit hex `.mem` files alongside `Q0.16` scaling factors and `RMSNorm` parameters.
-- **Host Runtime (`python/host_benchmark.py`):** Encodes prompts with the 512-token BPE tokenizer, streams token IDs over **3 Mbps USB-UART** to the Arty A7, and reads back generated token IDs and hardware cycle counts.
-- **On-Chip FPGA Engine (`rtl/minitaalas_top.sv`):** Executes the full autoregressive forward pass (`Embedding -> 4x Transformer Blocks -> LM Head -> Argmax`) autonomously inside on-chip BRAM and LUT/DSP fabric with zero external DDR3L accesses.
-
-### 2. FPGA Internal Microarchitecture
 
 ```text
 [3 Mbps UART RX] ──▶ [Token & Pos Embedding BRAM] ──▶ [Layer Sequencer FSM]
@@ -37,44 +29,25 @@ Inspired by Taalas's hardwired silicon architecture, **MiniTaalas** bypasses ext
 │                    4x Micro-Llama Transformer Loop                      │
 │                                                                         │
 │  1. SubLN RMSNorm + Dynamic INT8 AbsMax Quantizer (DSP48E1 + Rsqrt LUT) │
-│  2. BitLinear Q/K/V Engine (Weight BRAM ROM ──▶ 16-Lane Ternary MAC)    │
-│  3. GQA Attention Core (KV-Cache BRAM ──▶ Q·K^T ──▶ Softmax LUT ──▶ ·V) │
-│  4. BitLinear Wo + Residual Add (128-element Activation Register File)  │
-│  5. SubLN + BitLinear FFN Up ──▶ ReLU² ──▶ BitLinear FFN Down + Resid   │
+│  2. 4x Parallel BitLinear Engine (128-bit Unified BRAM ──▶ 64 MAC Lanes)│
+│  3. Per-Layer Q0.16 Scale/Shift Calibration (scales.mem LUT)            │
+│  4. GQA Attention Core (128 KB KV-Cache ──▶ Q·K^T ──▶ Softmax ──▶ ·V)   │
+│  5. INT16 Residual Stream + Squared ReLU (ReLU²) FFN                    │
 └─────────────────────────────────────────────────────────────────────────┘
       │
       ▼
 [Final RMSNorm + LM Head BitLinear (512 logits)] ──▶ [Argmax] ──▶ [UART TX]
 ```
 
-### 3. Core RTL Modules
-
-1. **`layer_sequencer.sv` (Master Control FSM — Planned):** Steps through autoregressive token generation (`pos = 0..255`, `layer = 0..3`), drives weight BRAM addresses, manages ping-pong scratchpad buffers (`act_buf_a` / `act_buf_b`), and tracks end-to-end hardware cycle counts.
-2. **`rmsnorm_quant.sv` (SubLN + Dynamic `INT8` Quantizer — Planned):** Computes RMSNorm via a DSP48E1 sum-of-squares accumulator and a 256-entry `rsqrt` LUT while tracking `max(|x_i|)` to quantize activations to signed `INT8` (`[-127, 127]`) on the fly.
-3. **`bitlinear_mac16.sv` + `weight_rom.sv` (Ternary Compute Core):** Processes 16 `INT8` activations against 32 bits of packed ternary weights per clock cycle in LUTs with `AXI4-Stream` (`tvalid`/`tready`) handshaking. Completes a 128-wide dot product in 8 cycles and a `128x128` projection in 1,024 cycles (~10.2 us at 100 MHz).
-4. **`gqa_attention.sv` (Planned) + `gqa_kv_cache.sv` (GQA Engine):** Stores `INT8` Keys and Values (`2 KV heads x 32 dims`) in BRAM, sweeps `t = 0..current_pos` across 4 Query heads using DSP48E1 slices, applies a fixed-point `exp(x)` LUT Softmax, and accumulates the weighted `V` sum.
-5. **`post_proc_requant.sv` + `argmax_unit.sv` (Planned):** Applies fixed-point `Q0.16` scaling, executes Squared ReLU (`max(0, x)^2`), handles residual adds, and tracks the winning logit ID across the 512-token `LM_Head` output.
-
-### 4. On-Chip Memory Budget (`XC7A100T`: 607.5 KB Total BRAM)
+### On-Chip Memory Budget (`XC7A100T`: 607.5 KB Total BRAM)
 
 | Buffer / ROM | Dimensions | Precision | BRAM Usage |
 | :--- | :--- | :--- | :--- |
-| **Transformer Weights (`4 layers`)** | ~655K weights | 2-bit ternary | **~164 KB** |
-| **Token + Pos Embeddings & LM Head** | `512x128` + `256x128` + `512x128` | `INT8` / 2-bit | **~112 KB** |
+| **Unified Transformer + LM Head Weights** | `10,240 x 128-bit` | 2-bit ternary | **160 KB** |
+| **Token + Pos Embeddings** | `512x128` + `256x128` | `INT8` | **96 KB** |
 | **GQA KV Cache (`4 layers x 256 pos`)** | `4 x 256 x 2 x 32 x 2` | `INT8` | **128 KB** |
-| **Ping-Pong Activation & Attention Scratchpads** | `2 x 384` + `256` scores | `INT16` | **~4 KB** |
-| **Total On-Chip BRAM Used** | — | — | **~408 KB (67%)** |
-
----
-
-## Planned Microarchitectural Refinements (Bring-Up & Scaling Roadmap)
-
-All datapath blocks communicate over **`AXI4-Stream` (`tvalid`/`tready`)** handshakes so these post-bring-up optimizations can be dropped in without rewriting the surrounding pipeline:
-
-1. **2-Stage Pipelined Adder Tree (`bitlinear_mac16.sv`):** Split the single-cycle 16-lane combinational adder tree into a 2-stage pipeline if it becomes the critical path on Artix-7 (`-1` speed grade) during 100–150 MHz timing closure (`WNS >= 0 ns`).
-2. **Unified Contiguous Weight BRAM:** Pack all 4 transformer layers into a single contiguous BRAM addressed via a base-offset table in `layer_sequencer.sv` to avoid 20–30% memory waste from per-matrix 18Kb/36Kb BRAM tile rounding.
-3. **Fixed-Point Dynamic Range & Precision:** Maintain the residual stream in `INT16`, move from a global requantization factor to per-layer shift/scale constants (to absorb `ReLU^2` dynamic range), and upgrade Softmax from a coarse LUT to a piecewise-linear approximation if attention accuracy drifts past ~64 tokens.
-4. **4x Parallel MAC Scaling (64 Lanes):** Widen the weight BRAM read bus to 128 bits and instantiate 4 parallel `bitlinear_mac16` engines to compute 4 output neurons simultaneously, cutting projection latency by ~4x.
+| **Per-Layer Scales & Ping-Pong Scratchpads** | `32x32b` + `2x384` + `256` | `INT16` / `Q0.16` | **~4 KB** |
+| **Total On-Chip BRAM Used** | — | — | **~388 KB (64%)** |
 
 ---
 
@@ -83,44 +56,59 @@ All datapath blocks communicate over **`AXI4-Stream` (`tvalid`/`tready`)** hands
 ```text
 MiniTaalas/
 ├── python/
-│   ├── train_bitnet_micro.py   # QAT BitNet b1.58 Micro-Llama model & Vivado .mem exporter
-│   ├── host_benchmark.py       # 3 Mbps UART host driver & hardware cycle-counter benchmark
-│   └── requirements.txt        # PyTorch, NumPy, pyserial, and cocotb dependencies
+│   ├── train_bitnet_micro.py   # QAT BitNet b1.58 TinyStories trainer & 128-bit .mem exporter
+│   ├── host_runtime.py         # 3 Mbps UART interactive chat & silicon tokens/sec driver
+│   ├── host_benchmark.py       # Standalone UART dot-product benchmark
+│   └── requirements.txt        # PyTorch, NumPy, pyserial, datasets, tokenizers, cocotb
 ├── rtl/
-│   ├── bitlinear_mac16.sv      # 16-lane multiplier-free ternary dot-product engine (AXI4-Stream)
-│   ├── weight_rom.sv           # Synchronous Block RAM ROM initialized via $readmemh
-│   ├── post_proc_requant.sv    # Pipelined bias-add, ReLU^2, fixed-point scale & INT8 saturation
-│   ├── gqa_kv_cache.sv         # On-chip BRAM Grouped-Query Attention KV cache (4 layers x 256 seq)
+│   ├── bitlinear_mac16.sv      # 2-stage pipelined 16-lane multiplier-free ternary MAC
+│   ├── weight_rom.sv           # Parameterized synchronous BRAM ROM ($readmemh)
+│   ├── rmsnorm_quant.sv        # Fused SubLN RMSNorm + dynamic absmax INT8 quantizer
+│   ├── gqa_kv_cache.sv         # 128 KB on-chip BRAM GQA KV cache (4 layers x 256 seq)
+│   ├── gqa_attention.sv        # Single-token 4Q/2KV attention + piecewise-linear Softmax
+│   ├── argmax_unit.sv          # Streaming 512-logit Argmax
+│   ├── layer_sequencer.sv      # Master 4-layer FSM driving 4x parallel MACs + per-layer scales
 │   ├── uart_rx_tx.sv           # 3 Mbps 8N1 USB-UART transceiver for Arty A7 FT2232HQ
-│   └── minitaalas_top.sv       # Top-level Arty A7-100T wrapper with cycle-accurate latency counter
+│   └── minitaalas_top.sv       # Top-level Arty A7-100T SoC wrapper
+├── scripts/
+│   ├── build_bitstream.tcl     # Automated Non-Project Vivado synthesis/impl/bitstream script
+│   └── program_arty.tcl        # Automated Vivado JTAG programming script for Arty A7-100T
 ├── tb/
-│   └── test_bitlinear_mac16.py # cocotb + Verilator cycle-accurate testbench vs. Python golden model
+│   ├── test_bitlinear_mac16.py # 50-trial randomized ternary MAC cocotb testbench
+│   ├── test_argmax_unit.py     # 20-trial randomized 512-logit Argmax cocotb testbench
+│   └── test_minitaalas_e2e.py  # Multi-token full 4-layer SoC UART E2E cocotb testbench
 ├── constraints/
 │   └── arty_a7_100t.xdc        # Digilent Arty A7-100T pinout & 100 MHz clock constraints
-└── Makefile                    # Verilator lint & cocotb simulation targets
+└── Makefile                    # Lint, simulation, weight export, Vivado build & program targets
 ```
 
 ---
 
-## Quick Start
+## Quick Start (Simulation -> Training -> Arty A7-100T)
 
-### 1. Export Ternary Weights
+### 1. Lint & Simulate Full SoC (`Verilator` + `cocotb`)
 ```bash
 pip install -r python/requirements.txt
-python python/train_bitnet_micro.py
-```
-
-### 2. Lint & Simulate RTL (`Verilator` + `cocotb`)
-```bash
 make lint
-make sim
+make sim && make sim-argmax && make sim-e2e
 ```
 
-### 3. Synthesize & Run on Arty A7-100T (`AMD Vivado`)
-1. Create a new RTL project targeting **`xc7a100tcsg324-1`** with top module `minitaalas_top`.
-2. Add all files in `rtl/`, `constraints/arty_a7_100t.xdc`, and `rtl_weights/blocks_0_wq.mem`.
-3. Generate the bitstream (`WNS >= 0 ns` at 100 MHz) and program the board.
-4. Benchmark live hardware execution from your PC:
+### 2. Generate Weights (Smoke Test or TinyStories QAT)
 ```bash
-python python/host_benchmark.py --port /dev/ttyUSB1 --mem rtl_weights/blocks_0_wq.mem
+# Fast smoke-test weights (instant)
+make weights
+
+# OR train real English weights on TinyStories (CUDA recommended)
+python python/train_bitnet_micro.py --train --steps 1500 --max-stories 20000
+```
+
+### 3. Build Bitstream & Program Arty A7-100T (`AMD Vivado`)
+```bash
+make bitstream
+make program
+```
+
+### 4. Run Live Inference Over 3 Mbps UART
+```bash
+python python/host_runtime.py --port COM4 --prompt "Once upon a time"
 ```

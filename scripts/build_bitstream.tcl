@@ -16,8 +16,9 @@ set build_dir   [expr {$argc >= 2 ? [lindex $argv 1] : "build/vivado"}]
 set wgt_file [file normalize "${weights_dir}/weights_unified.mem"]
 set tok_file [file normalize "${weights_dir}/tok_emb.mem"]
 set pos_file [file normalize "${weights_dir}/pos_emb.mem"]
+set scl_file [file normalize "${weights_dir}/scales.mem"]
 
-foreach f [list $wgt_file $tok_file $pos_file] {
+foreach f [list $wgt_file $tok_file $pos_file $scl_file] {
     if {![file exists $f]} {
         puts "ERROR: Missing memory file: $f"
         puts "Run 'python python/train_bitnet_micro.py' first to generate .mem files."
@@ -31,6 +32,7 @@ puts "=== MiniTaalas Vivado Build ==="
 puts "Part:        $part_name"
 puts "Top Module:  $top_module"
 puts "Weights:     $wgt_file"
+puts "Scales:      $scl_file"
 puts "Build Dir:   $build_dir"
 
 # 1. Read SystemVerilog RTL Sources & Arty A7-100T Constraints
@@ -43,7 +45,8 @@ synth_design \
     -part $part_name \
     -generic "WEIGHT_FILE=${wgt_file}" \
     -generic "TOK_EMB_FILE=${tok_file}" \
-    -generic "POS_EMB_FILE=${pos_file}"
+    -generic "POS_EMB_FILE=${pos_file}" \
+    -generic "SCALES_FILE=${scl_file}"
 
 write_checkpoint -force "${build_dir}/post_synth.dcp"
 report_utilization -file "${build_dir}/post_synth_util.rpt"
@@ -58,8 +61,8 @@ route_design
 write_checkpoint -force "${build_dir}/post_route.dcp"
 
 # 4. Reports (Timing & Resource Utilization)
-report_timing_summary -file "${build_dir}/timing_summary.rpt"
-report_utilization    -file "${build_dir}/utilization.rpt"
+report_timing_summary  -file "${build_dir}/timing_summary.rpt"
+report_utilization     -file "${build_dir}/utilization.rpt"
 report_ram_utilization -file "${build_dir}/ram_utilization.rpt"
 
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
