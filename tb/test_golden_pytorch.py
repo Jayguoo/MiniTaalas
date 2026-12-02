@@ -1,12 +1,8 @@
 import os
-import sys
 import numpy as np
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "python")))
-from train_bitnet_micro import MicroBitLlama, export_to_mem  # noqa: E402
 
 
 def clip_s(val: int, lo: int, hi: int) -> int:
@@ -14,7 +10,7 @@ def clip_s(val: int, lo: int, hi: int) -> int:
 
 
 def golden_rmsnorm_hw(vec: np.ndarray) -> np.ndarray:
-    """Bit-exact replica of rmsnorm_quant.sv."""
+    """Bit-exact replica of rmsnorm_quant.sv (Q8.8 norm + exact Q8.16 reciprocal)."""
     n = len(vec)
     x = vec.astype(np.int64)
     sum_sq = int(np.sum(x * x))
@@ -35,10 +31,10 @@ def golden_rmsnorm_hw(vec: np.ndarray) -> np.ndarray:
 
     if max_abs == 0:
         return np.zeros(n, dtype=np.int8)
-    q_mult = 32512 // max_abs
+    q_mult = 8323072 // max_abs
     out = np.zeros(n, dtype=np.int8)
     for i in range(n):
-        out[i] = clip_s((int(norm[i]) * q_mult) >> 8, -127, 127)
+        out[i] = clip_s((int(norm[i]) * q_mult) >> 16, -127, 127)
     return out
 
 
@@ -195,8 +191,6 @@ async def test_golden_70_token_sequence(dut):
     run 70 autoregressive steps (> 64 tokens) on minitaalas_top, and assert 100%
     token-for-token match against the Python fixed-point reference.
     """
-    import torch
-
     weights_dir = os.environ.get("GOLDEN_WEIGHTS_DIR", "sim_build/golden_weights")
     assert os.path.exists(os.path.join(weights_dir, "weights_unified.mem")), (
         f"Missing {weights_dir}. Run via 'make sim-golden'."

@@ -279,7 +279,7 @@ module layer_sequencer #(
             argmax_s_valid <= 1'b0;
 
             if (state != ST_IDLE && state != ST_DONE) begin
-                cycle_cnt <= cycle_cnt + 1'b1;
+                cycle_cnt <= cycle_cnt + 32'd1;
             end
 
             case (state)
@@ -315,7 +315,7 @@ module layer_sequencer #(
                         norm_mode_384 <= 1'b0;
                         state         <= ST_NORM_FEED;
                     end else begin
-                        norm_idx <= norm_idx + 1'b1;
+                        norm_idx <= norm_idx + 9'd1;
                         state    <= ST_INIT_EMB_RD;
                     end
                 end
@@ -328,7 +328,7 @@ module layer_sequencer #(
                             norm_m_ready <= 1'b1;
                             state        <= ST_NORM_DRAIN;
                         end else begin
-                            norm_idx <= norm_idx + 1'b1;
+                            norm_idx <= norm_idx + 9'd1;
                         end
                     end
                 end
@@ -376,7 +376,7 @@ module layer_sequencer #(
                             endcase
                             state <= ST_MATVEC_FETCH;
                         end else begin
-                            norm_idx <= norm_idx + 1'b1;
+                            norm_idx <= norm_idx + 9'd1;
                         end
                     end
                 end
@@ -400,7 +400,7 @@ module layer_sequencer #(
                             mac_out_ready <= 1'b1;
                             state         <= ST_MATVEC_WAIT;
                         end else begin
-                            beat_idx <= beat_idx + 1'b1;
+                            beat_idx <= beat_idx + 5'd1;
                             state    <= ST_MATVEC_FETCH;
                         end
                     end
@@ -527,7 +527,7 @@ module layer_sequencer #(
                                         norm_mode_384 <= 1'b0;
                                         state         <= ST_NORM_FEED;
                                     end else begin
-                                        layer_cnt     <= layer_cnt + 1'b1;
+                                        layer_cnt     <= layer_cnt + 2'd1;
                                         cur_op        <= OP_ATTN_NORM;
                                         norm_idx      <= 9'd0;
                                         norm_max      <= 9'd127;
@@ -541,12 +541,12 @@ module layer_sequencer #(
                                 default: state <= ST_IDLE;
                             endcase
                         end else begin
-                            row_grp_idx <= row_grp_idx + 1'b1;
+                            row_grp_idx <= row_grp_idx + 8'd1;
                             beat_idx    <= 5'd0;
                             state       <= ST_MATVEC_FETCH;
                         end
                     end else begin
-                        drain_lane <= drain_lane + 1'b1;
+                        drain_lane <= drain_lane + 2'd1;
                     end
                 end
 

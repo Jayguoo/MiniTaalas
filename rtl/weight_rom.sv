@@ -2,8 +2,8 @@
 // Module: weight_rom
 // Description:
 //   Single-port synchronous Block RAM (BRAM) ROM initialized via $readmemh.
-//   Supports Vivado synthesis generics (INIT_FILE) as well as simulation
-//   runtime +plusargs (PLUSARG_NAME) for golden weight verification.
+//   Uses constant INIT_FILE parameter in Vivado synthesis, and supports
+//   runtime +plusargs (PLUSARG_NAME) in simulation for golden verification.
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -24,14 +24,23 @@ module weight_rom #(
 
     (* rom_style = "block" *) logic [DATA_WIDTH-1:0] mem [0:DEPTH-1];
 
-    string filename;
+`ifdef SYNTHESIS
     initial begin
+        if (INIT_FILE != "") begin
+            $readmemh(INIT_FILE, mem);
+        end else if (DEFAULT_VAL != '0) begin
+            for (int i = 0; i < DEPTH; i++) begin
+                mem[i] = DEFAULT_VAL;
+            end
+        end
+    end
+`else
+    initial begin
+        string filename;
         filename = INIT_FILE;
-`ifndef SYNTHESIS
         if (PLUSARG_NAME != "") begin
             void'($value$plusargs({PLUSARG_NAME, "=%s"}, filename));
         end
-`endif
         if (filename != "") begin
             $readmemh(filename, mem);
         end else if (DEFAULT_VAL != '0) begin
@@ -40,6 +49,7 @@ module weight_rom #(
             end
         end
     end
+`endif
 
     always_ff @(posedge clk) begin
         if (en) begin

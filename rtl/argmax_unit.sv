@@ -59,7 +59,7 @@ module argmax_unit #(
 
                 best_val <= next_best_val;
                 best_idx <= next_best_idx;
-                cur_idx  <= idx_now + 1'b1;
+                cur_idx  <= idx_now + ID_WIDTH'(1);
 
                 if (s_last) begin
                     m_valid     <= 1'b1;

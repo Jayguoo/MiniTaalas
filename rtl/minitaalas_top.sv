@@ -413,7 +413,7 @@ module minitaalas_top #(
             rx_toggle       <= 1'b0;
             done_toggle     <= 1'b0;
         end else begin
-            heartbeat <= heartbeat + 1'b1;
+            heartbeat <= heartbeat + 26'd1;
             seq_start <= 1'b0;
             tx_valid  <= 1'b0;
 
@@ -478,7 +478,7 @@ module minitaalas_top #(
                         if (tx_idx == 3'd5) begin
                             h_state <= H_RECV;
                         end else begin
-                            tx_idx <= tx_idx + 1'b1;
+                            tx_idx <= tx_idx + 3'd1;
                         end
                     end
                 end

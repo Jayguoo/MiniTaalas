@@ -4,18 +4,6 @@
 //   Single-token autoregressive Grouped-Query Attention (GQA) engine.
 //   Architecture: 4 Query heads, 2 KV heads (2:1 GQA sharing), head_dim = 32,
 //   max_seq_len = 256. Interfaces directly with `gqa_kv_cache`.
-//
-//   Execution per Query Head (h = 0..3, kv_h = h[1]):
-//     1. Score Sweep (t = 0..cur_pos):
-//        score[t] = clamp((sum_{d=0..31} Q[h,d] * K[t,kv_h,d]) * (181 / 16384), INT16)
-//        Tracks max_score for numerically stable Softmax.
-//     2. Fixed-Point Softmax Sweep (t = 0..cur_pos):
-//        attn_w[t] = exp_neg_approx(clamp(max_score - score[t], 0, 255))
-//        Accumulates sum_exp across sequence length.
-//     3. Exact Reciprocal (17-cycle restoring divider):
-//        sum_exp_inv = floor(65536 / sum_exp) in Q0.16.
-//     4. Value Weighted Sum (d = 0..31, t = 0..cur_pos):
-//        out[h,d] = clamp((sum_t attn_w[t] * V[t,kv_h,d]) * sum_exp_inv >> 16, -127, 127)
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -175,7 +163,6 @@ module gqa_attention #(
 
                     if (dim_idx == 5'd31) begin
                         // Scale INT8*INT8 dot product by (1/sqrt(32)) / 16 ~= 181 / 16384
-                        // Prevents INT16 wrap-around and matches exp(-diff/16) dynamic range
                         logic signed [31:0] scaled_full;
                         logic signed [15:0] scaled_score;
                         scaled_full = (32'(next_dot) * 32'sd181) >>> 14;
@@ -200,12 +187,12 @@ module gqa_attention #(
                             sum_exp <= '0;
                             state   <= ST_SOFTMAX;
                         end else begin
-                            pos_idx <= pos_idx + 1'b1;
+                            pos_idx <= pos_idx + 8'd1;
                             state   <= ST_QK_READ;
                         end
                     end else begin
                         dot_acc <= next_dot;
-                        dim_idx <= dim_idx + 1'b1;
+                        dim_idx <= dim_idx + 5'd1;
                         state   <= ST_QK_READ;
                     end
                 end
@@ -231,7 +218,7 @@ module gqa_attention #(
                         div_cnt  <= 5'd17;
                         state    <= ST_DIV_SUM;
                     end else begin
-                        pos_idx <= pos_idx + 1'b1;
+                        pos_idx <= pos_idx + 8'd1;
                     end
                 end
 
@@ -262,7 +249,7 @@ module gqa_attention #(
                             val_acc     <= '0;
                             state       <= ST_VAL_READ;
                         end else begin
-                            div_cnt <= div_cnt - 1'b1;
+                            div_cnt <= div_cnt - 5'd1;
                         end
                     end
                 end
@@ -307,17 +294,17 @@ module gqa_attention #(
                             if (head_idx == MAX_Q_HEAD) begin
                                 state <= ST_DONE;
                             end else begin
-                                head_idx  <= head_idx + 1'b1;
+                                head_idx  <= head_idx + 2'd1;
                                 max_score <= -16'sd32768;
                                 state     <= ST_QK_READ;
                             end
                         end else begin
-                            dim_idx <= dim_idx + 1'b1;
+                            dim_idx <= dim_idx + 5'd1;
                             state   <= ST_VAL_READ;
                         end
                     end else begin
                         val_acc <= next_val;
-                        pos_idx <= pos_idx + 1'b1;
+                        pos_idx <= pos_idx + 8'd1;
                         state   <= ST_VAL_READ;
                     end
                 end

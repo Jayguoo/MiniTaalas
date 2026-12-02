@@ -92,7 +92,7 @@ module uart_rx_tx #(
                         if (rx_bit_idx == 3'd7) begin
                             rx_state <= RX_STOP;
                         end else begin
-                            rx_bit_idx <= rx_bit_idx + 1'b1;
+                            rx_bit_idx <= rx_bit_idx + 3'd1;
                         end
                     end else begin
                         rx_clk_cnt <= rx_clk_cnt + 1;
@@ -162,7 +162,7 @@ module uart_rx_tx #(
                         if (tx_bit_idx == 3'd7) begin
                             tx_state <= TX_STOP;
                         end else begin
-                            tx_bit_idx <= tx_bit_idx + 1'b1;
+                            tx_bit_idx <= tx_bit_idx + 3'd1;
                         end
                     end else begin
                         tx_clk_cnt <= tx_clk_cnt + 1;

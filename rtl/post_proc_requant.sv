@@ -58,10 +58,10 @@ module post_proc_requant #(
             s1_valid <= s_axis_tvalid;
             if (s_axis_tvalid) begin
                 logic signed [ACC_WIDTH:0] biased;
-                biased = ACC_WIDTH'(s_axis_tdata) + ACC_WIDTH'(s_axis_bias);
+                biased = (ACC_WIDTH + 1)'(s_axis_tdata) + (ACC_WIDTH + 1)'(s_axis_bias);
 
                 if (use_relu_sq) begin
-                    if (biased <= 0) begin
+                    if (biased <= '0) begin
                         s1_val <= 48'sd0;
                     end else begin
                         s1_val <= 48'(biased) * 48'(biased);
@@ -83,7 +83,7 @@ module post_proc_requant #(
         end else if (s2_ready) begin
             s2_valid <= s1_valid;
             if (s1_valid) begin
-                s2_scaled <= s1_val * $signed({1'b0, quant_scale});
+                s2_scaled <= 64'(s1_val) * $signed({{(64-SCALE_WIDTH){1'b0}}, quant_scale});
             end
         end
     end

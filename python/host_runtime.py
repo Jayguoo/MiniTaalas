@@ -32,7 +32,7 @@ def run_chat(port: str, baud: int, tokenizer_path: str, prompt: str, max_new_tok
     if os.path.exists(tokenizer_path):
         from tokenizers import Tokenizer
         tokenizer = Tokenizer.from_file(tokenizer_path)
-        prompt_ids = tokenizer.encode(prompt).ids
+        prompt_ids = tokenizer.encode(prompt).ids or [0]
     else:
         print(f"[Warn] Tokenizer not found at {tokenizer_path}; running raw token ID benchmark.")
         prompt_ids = [1, 2, 3, 4]

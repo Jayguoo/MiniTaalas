@@ -10,8 +10,8 @@
 //     2. S_CALC_RMS: Compute Q1.15 inv_rms approximation via leading-one shift.
 //     3. S_NORM_PASS: Scale each buffered x[i] into Q8.8 INT16 (preserving 8
 //        fractional bits) and track post-norm absmax.
-//     4. S_CALC_QUANT: Run 16-cycle restoring divider for exact Q8.8
-//        quant_mult = (127 * 256) / max_abs_norm.
+//     4. S_CALC_QUANT: Run 24-cycle restoring divider for exact Q0.16
+//        quant_mult = (127 * 65536) / max_abs_norm (no collapse on spiky ReLU^2).
 //     5. S_EMIT / S_EMIT_WAIT: Stream out signed INT8 [-127, 127] over
 //        AXI4-Stream with full tvalid/tready backpressure safety on tlast.
 // ============================================================================
@@ -63,11 +63,11 @@ module rmsnorm_quant #(
     logic [47:0]       sum_sq;
     logic [15:0]       inv_rms_q15;    // Q1.15 approximate 1/sqrt(mean_sq)
     logic [15:0]       max_abs_norm;
-    logic [15:0]       quant_mult_q8;  // Exact Q8.8 (127 * 256 / max_abs_norm)
+    logic [23:0]       quant_mult_q16; // Exact Q8.16 (127 * 65536 / max_abs_norm)
 
-    // 16-cycle restoring divider registers for exact absmax reciprocal
+    // 24-cycle restoring divider registers for exact absmax reciprocal
     logic [16:0]       div_rem;
-    logic [15:0]       div_quot;
+    logic [23:0]       div_quot;
     logic [4:0]        div_cnt;
 
     assign s_axis_tready = (state == S_LOAD);
@@ -100,9 +100,9 @@ module rmsnorm_quant #(
         if (mean_sq == 32'd0) begin
             rsqrt_approx = 16'd32767;
         end else if (msb_pos[0] == 1'b0) begin
-            rsqrt_approx = 16'd32768 >> (msb_pos >> 1);
+            rsqrt_approx = 16'd32768 >> msb_pos[4:1];
         end else begin
-            rsqrt_approx = 16'd23170 >> (msb_pos >> 1);
+            rsqrt_approx = 16'd23170 >> msb_pos[4:1];
         end
     end
 
@@ -111,18 +111,18 @@ module rmsnorm_quant #(
     // ------------------------------------------------------------------------
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state         <= S_LOAD;
-            idx           <= '0;
-            sum_sq        <= '0;
-            inv_rms_q15   <= '0;
-            max_abs_norm  <= '0;
-            quant_mult_q8 <= '0;
-            div_rem       <= '0;
-            div_quot      <= '0;
-            div_cnt       <= '0;
-            m_axis_tvalid <= 1'b0;
-            m_axis_tdata  <= '0;
-            m_axis_tlast  <= 1'b0;
+            state          <= S_LOAD;
+            idx            <= '0;
+            sum_sq         <= '0;
+            inv_rms_q15    <= '0;
+            max_abs_norm   <= '0;
+            quant_mult_q16 <= '0;
+            div_rem        <= '0;
+            div_quot       <= '0;
+            div_cnt        <= '0;
+            m_axis_tvalid  <= 1'b0;
+            m_axis_tdata   <= '0;
+            m_axis_tlast   <= 1'b0;
         end else begin
             case (state)
                 // Phase 1: Buffer incoming INT16 vector & accumulate sum of squares
@@ -141,7 +141,7 @@ module rmsnorm_quant #(
                             idx   <= '0;
                             state <= S_CALC_RMS;
                         end else begin
-                            idx <= idx + 1'b1;
+                            idx <= idx + IDX_W'(1);
                         end
                     end
                 end
@@ -182,40 +182,40 @@ module rmsnorm_quant #(
                     if (idx == vec_len_m1) begin
                         idx      <= '0;
                         div_rem  <= 17'd0;
-                        div_quot <= 16'd32512; // 127 << 8
-                        div_cnt  <= 5'd16;
+                        div_quot <= 24'd8323072; // 127 << 16
+                        div_cnt  <= 5'd24;
                         state    <= S_CALC_QUANT;
                     end else begin
-                        idx <= idx + 1'b1;
+                        idx <= idx + IDX_W'(1);
                     end
                 end
 
-                // Phase 4: 16-cycle restoring divider for exact (127 * 256) / max_abs_norm
+                // Phase 4: 24-cycle restoring divider for exact (127 * 65536) / max_abs_norm
                 S_CALC_QUANT: begin
                     if (max_abs_norm == 16'd0) begin
-                        quant_mult_q8 <= 16'd0;
-                        idx           <= '0;
-                        state         <= S_EMIT;
+                        quant_mult_q16 <= 24'd0;
+                        idx            <= '0;
+                        state          <= S_EMIT;
                     end else begin
                         logic [16:0] rem_shift;
-                        logic [15:0] next_quot;
+                        logic [23:0] next_quot;
 
-                        rem_shift = {div_rem[15:0], div_quot[15]};
+                        rem_shift = {div_rem[15:0], div_quot[23]};
                         if (rem_shift >= {1'b0, max_abs_norm}) begin
                             div_rem   <= rem_shift - {1'b0, max_abs_norm};
-                            next_quot = {div_quot[14:0], 1'b1};
+                            next_quot = {div_quot[22:0], 1'b1};
                         end else begin
                             div_rem   <= rem_shift;
-                            next_quot = {div_quot[14:0], 1'b0};
+                            next_quot = {div_quot[22:0], 1'b0};
                         end
                         div_quot <= next_quot;
 
                         if (div_cnt == 5'd1) begin
-                            quant_mult_q8 <= next_quot;
-                            idx           <= '0;
-                            state         <= S_EMIT;
+                            quant_mult_q16 <= next_quot;
+                            idx            <= '0;
+                            state          <= S_EMIT;
                         end else begin
-                            div_cnt <= div_cnt - 1'b1;
+                            div_cnt <= div_cnt - 5'd1;
                         end
                     end
                 end
@@ -223,15 +223,15 @@ module rmsnorm_quant #(
                 // Phase 5: Stream out quantized INT8 activations [-127, 127]
                 S_EMIT: begin
                     if (!m_axis_tvalid || m_axis_tready) begin
-                        logic signed [31:0] q_prod;
-                        logic signed [23:0] q_shifted;
+                        logic signed [40:0] q_prod;
+                        logic signed [24:0] q_shifted;
 
-                        q_prod    = 32'(vec_buf[idx]) * $signed({16'd0, quant_mult_q8});
-                        q_shifted = q_prod[31:8]; // Q8.8 right-shift by 8
+                        q_prod    = 41'(vec_buf[idx]) * $signed({17'd0, quant_mult_q16});
+                        q_shifted = q_prod[40:16]; // Arithmetic right-shift by 16
 
-                        if (q_shifted > 24'sd127) begin
+                        if (q_shifted > 25'sd127) begin
                             m_axis_tdata <= 8'sd127;
-                        end else if (q_shifted < -24'sd127) begin
+                        end else if (q_shifted < -25'sd127) begin
                             m_axis_tdata <= -8'sd127;
                         end else begin
                             m_axis_tdata <= q_shifted[OUT_WIDTH-1:0];
@@ -244,7 +244,7 @@ module rmsnorm_quant #(
                             idx   <= '0;
                             state <= S_EMIT_WAIT;
                         end else begin
-                            idx <= idx + 1'b1;
+                            idx <= idx + IDX_W'(1);
                         end
                     end
                 end
