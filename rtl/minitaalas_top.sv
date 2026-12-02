@@ -58,10 +58,11 @@ module minitaalas_top #(
     logic [127:0] wrom_dout;
 
     weight_rom #(
-        .ADDR_WIDTH (14),
-        .DATA_WIDTH (128),
-        .DEPTH      (10240),
-        .INIT_FILE  (WEIGHT_FILE)
+        .ADDR_WIDTH   (14),
+        .DATA_WIDTH   (128),
+        .DEPTH        (10240),
+        .INIT_FILE    (WEIGHT_FILE),
+        .PLUSARG_NAME ("WEIGHT_FILE")
     ) u_wrom_unified (
         .clk  (clk),
         .en   (wrom_en),
@@ -76,10 +77,11 @@ module minitaalas_top #(
     logic [7:0]  pos_emb_dout_u;
 
     weight_rom #(
-        .ADDR_WIDTH (16),
-        .DATA_WIDTH (8),
-        .DEPTH      (65536),
-        .INIT_FILE  (TOK_EMB_FILE)
+        .ADDR_WIDTH   (16),
+        .DATA_WIDTH   (8),
+        .DEPTH        (65536),
+        .INIT_FILE    (TOK_EMB_FILE),
+        .PLUSARG_NAME ("TOK_EMB_FILE")
     ) u_tok_emb (
         .clk  (clk),
         .en   (emb_re),
@@ -88,10 +90,11 @@ module minitaalas_top #(
     );
 
     weight_rom #(
-        .ADDR_WIDTH (15),
-        .DATA_WIDTH (8),
-        .DEPTH      (32768),
-        .INIT_FILE  (POS_EMB_FILE)
+        .ADDR_WIDTH   (15),
+        .DATA_WIDTH   (8),
+        .DEPTH        (32768),
+        .INIT_FILE    (POS_EMB_FILE),
+        .PLUSARG_NAME ("POS_EMB_FILE")
     ) u_pos_emb (
         .clk  (clk),
         .en   (emb_re),
@@ -106,11 +109,12 @@ module minitaalas_top #(
     /* verilator lint_on UNUSEDSIGNAL */
 
     weight_rom #(
-        .ADDR_WIDTH  (5),
-        .DATA_WIDTH  (32),
-        .DEPTH       (32),
-        .INIT_FILE   (SCALES_FILE),
-        .DEFAULT_VAL (32'h0010_1000)
+        .ADDR_WIDTH   (5),
+        .DATA_WIDTH   (32),
+        .DEPTH        (32),
+        .INIT_FILE    (SCALES_FILE),
+        .PLUSARG_NAME ("SCALES_FILE"),
+        .DEFAULT_VAL  (32'h0010_1000)
     ) u_scales_rom (
         .clk  (clk),
         .en   (1'b1),

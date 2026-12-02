@@ -21,7 +21,9 @@ EXTRA_ARGS += -Wall --trace
 
 include $(shell cocotb-config --makefiles)/Makefile.sim
 
-.PHONY: lint sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-all weights bitstream program
+GOLDEN_DIR := $(PWD)/sim_build/golden_weights
+
+.PHONY: lint sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-golden sim-all weights bitstream program bringup
 lint:
 	verilator --lint-only -Wall -Irtl --top-module minitaalas_top \
 		rtl/bitlinear_mac16.sv \
@@ -47,7 +49,13 @@ sim-gqa:
 sim-e2e:
 	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="-Wall -GBAUD_RATE=10000000"
 
-sim-all: lint sim sim-argmax sim-rmsnorm sim-gqa sim-e2e
+sim-golden:
+	python3 -c "import torch; torch.manual_seed(7); from python.train_bitnet_micro import MicroBitLlama, export_to_mem; export_to_mem(MicroBitLlama(), '$(GOLDEN_DIR)')"
+	GOLDEN_WEIGHTS_DIR=$(GOLDEN_DIR) $(MAKE) TOPLEVEL=minitaalas_top MODULE=test_golden_pytorch \
+		EXTRA_ARGS="-Wall -GBAUD_RATE=10000000" \
+		PLUSARGS="+WEIGHT_FILE=$(GOLDEN_DIR)/weights_unified.mem +TOK_EMB_FILE=$(GOLDEN_DIR)/tok_emb.mem +POS_EMB_FILE=$(GOLDEN_DIR)/pos_emb.mem +SCALES_FILE=$(GOLDEN_DIR)/scales.mem"
+
+sim-all: lint sim sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-golden
 
 weights:
 	python3 python/train_bitnet_micro.py
@@ -57,3 +65,6 @@ bitstream:
 
 program:
 	vivado -mode batch -source scripts/program_arty.tcl
+
+bringup:
+	bash scripts/bringup_check.sh
