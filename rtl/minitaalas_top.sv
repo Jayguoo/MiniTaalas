@@ -24,9 +24,13 @@ module minitaalas_top #(
 );
     // ------------------------------------------------------------------------
     // 0. Clock Synthesis: 100 MHz Board Oscillator -> 40 MHz Core Clock
+    //    (Bypassed under simulation/lint so Verilator needs no Xilinx UNISIM)
     // ------------------------------------------------------------------------
-    logic mmcm_clkfb, mmcm_clkout0, mmcm_locked;
     logic core_clk;
+    logic mmcm_locked;
+
+`ifdef SYNTHESIS
+    logic mmcm_clkfb, mmcm_clkout0;
 
     MMCME2_BASE #(
         .BANDWIDTH        ("OPTIMIZED"),
@@ -59,6 +63,10 @@ module minitaalas_top #(
         .I (mmcm_clkout0),
         .O (core_clk)
     );
+`else
+    assign core_clk    = clk;
+    assign mmcm_locked = 1'b1;
+`endif
 
     localparam int RX_TIMEOUT_CLKS = CLK_FREQ / 100; // 10 ms framing watchdog
     wire rst_n = (~btn_rst) & mmcm_locked;

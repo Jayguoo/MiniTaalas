@@ -15,7 +15,9 @@ module layer_sequencer #(
     parameter int D_MODEL     = 128,
     parameter int FFN_DIM     = 384,
     parameter int VOCAB_SIZE  = 512,
+    /* verilator lint_off UNUSEDPARAM */
     parameter int MAX_SEQ_LEN = 256
+    /* verilator lint_on UNUSEDPARAM */
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -363,7 +365,7 @@ module layer_sequencer #(
                                 end
                                 OP_FINAL_NORM: begin
                                     cur_op      <= OP_LM_HEAD;
-                                    row_grp_max <= 8'd127; // 512 / 4 - 1
+                                    row_grp_max <= 8'(VOCAB_SIZE / 4 - 1);
                                     beat_max    <= 5'd7;
                                     base_w_addr <= OFF_LM_HEAD;
                                 end
@@ -473,7 +475,7 @@ module layer_sequencer #(
                         OP_LM_HEAD: begin
                             argmax_s_valid <= 1'b1;
                             argmax_s_first <= (full_row == 10'd0);
-                            argmax_s_last  <= (full_row == 10'd511);
+                            argmax_s_last  <= (full_row == 10'(VOCAB_SIZE - 1));
                             argmax_s_logit <= sat24;
                         end
                         default: ;

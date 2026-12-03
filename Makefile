@@ -16,6 +16,7 @@ VERILOG_SOURCES += $(PWD)/rtl/bitlinear_mac16.sv \
 
 TOPLEVEL ?= bitlinear_mac16
 MODULE ?= test_bitlinear_mac16
+SIM_BUILD := $(PWD)/sim_build/$(TOPLEVEL)
 
 EXTRA_ARGS += -Wall --trace
 
@@ -47,12 +48,12 @@ sim-gqa:
 	$(MAKE) TOPLEVEL=gqa_attention MODULE=test_gqa_attention
 
 sim-e2e:
-	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="-Wall -GBAUD_RATE=10000000"
+	$(MAKE) TOPLEVEL=minitaalas_top MODULE=test_minitaalas_e2e EXTRA_ARGS="-Wall -GCLK_FREQ=100000000 -GBAUD_RATE=10000000"
 
 sim-golden:
 	python3 -c "import torch; torch.manual_seed(7); from python.train_bitnet_micro import MicroBitLlama, export_to_mem; export_to_mem(MicroBitLlama(), '$(GOLDEN_DIR)')"
 	GOLDEN_WEIGHTS_DIR=$(GOLDEN_DIR) $(MAKE) TOPLEVEL=minitaalas_top MODULE=test_golden_pytorch \
-		EXTRA_ARGS="-Wall -GBAUD_RATE=10000000" \
+		EXTRA_ARGS="-Wall -GCLK_FREQ=100000000 -GBAUD_RATE=10000000" \
 		PLUSARGS="+WEIGHT_FILE=$(GOLDEN_DIR)/weights_unified.mem +TOK_EMB_FILE=$(GOLDEN_DIR)/tok_emb.mem +POS_EMB_FILE=$(GOLDEN_DIR)/pos_emb.mem +SCALES_FILE=$(GOLDEN_DIR)/scales.mem"
 
 sim-all: lint sim sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-golden
@@ -68,3 +69,6 @@ program:
 
 bringup:
 	bash scripts/bringup_check.sh
+
+clean::
+	@$(RM) -rf $(PWD)/sim_build

@@ -1,7 +1,7 @@
 import numpy as np
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import FallingEdge, RisingEdge
 
 
 def exp_neg_approx(diff: int) -> int:
@@ -74,25 +74,33 @@ async def test_gqa_attention_bit_exact(dut):
         dut.cur_pos.value = cur_pos
         dut.start.value = 1
         await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
         dut.start.value = 0
 
         # Simulate combinational Q read + 1-cycle synchronous KV-cache BRAM read
+        pending_kv = None
         while True:
+            await FallingEdge(dut.clk)
+
+            # Deliver BRAM read data registered on the preceding posedge
+            if pending_kv is not None:
+                rd_pos, rd_head, rd_dim = pending_kv
+                dut.kv_rd_k_data.value = int(k_cache[rd_pos, rd_head, rd_dim])
+                dut.kv_rd_v_data.value = int(v_cache[rd_pos, rd_head, rd_dim])
+
             # Combinational Q port (mirrors layer_sequencer.sv: assign gqa_q_rd_data = q_buf[gqa_q_rd_addr])
             q_addr = int(dut.q_rd_addr.value)
             dut.q_rd_data.value = int(q_vec[q_addr])
 
-            # Sample synchronous KV-cache inputs before clock edge
-            re = int(dut.kv_re.value)
-            rd_pos = int(dut.kv_rd_pos.value)
-            rd_head = int(dut.kv_rd_head.value)
-            rd_dim = int(dut.kv_rd_dim.value)
-
-            await RisingEdge(dut.clk)
-
-            if re:
-                dut.kv_rd_k_data.value = int(k_cache[rd_pos, rd_head, rd_dim])
-                dut.kv_rd_v_data.value = int(v_cache[rd_pos, rd_head, rd_dim])
+            # Sample synchronous KV-cache read request & outputs settled after posedge
+            if int(dut.kv_re.value) == 1:
+                pending_kv = (
+                    int(dut.kv_rd_pos.value),
+                    int(dut.kv_rd_head.value),
+                    int(dut.kv_rd_dim.value),
+                )
+            else:
+                pending_kv = None
 
             if int(dut.out_we.value) == 1:
                 hw_out[int(dut.out_wr_addr.value)] = dut.out_wr_data.value.signed_integer

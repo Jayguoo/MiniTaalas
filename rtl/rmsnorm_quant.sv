@@ -66,7 +66,7 @@ module rmsnorm_quant #(
     logic [23:0]       quant_mult_q16; // Exact Q8.16 (127 * 65536 / max_abs_norm)
 
     // 24-cycle restoring divider registers for exact absmax reciprocal
-    logic [16:0]       div_rem;
+    logic [15:0]       div_rem;
     logic [23:0]       div_quot;
     logic [4:0]        div_cnt;
 
@@ -181,7 +181,7 @@ module rmsnorm_quant #(
 
                     if (idx == vec_len_m1) begin
                         idx      <= '0;
-                        div_rem  <= 17'd0;
+                        div_rem  <= 16'd0;
                         div_quot <= 24'd8323072; // 127 << 16
                         div_cnt  <= 5'd24;
                         state    <= S_CALC_QUANT;
@@ -200,12 +200,12 @@ module rmsnorm_quant #(
                         logic [16:0] rem_shift;
                         logic [23:0] next_quot;
 
-                        rem_shift = {div_rem[15:0], div_quot[23]};
+                        rem_shift = {div_rem, div_quot[23]};
                         if (rem_shift >= {1'b0, max_abs_norm}) begin
-                            div_rem   <= rem_shift - {1'b0, max_abs_norm};
+                            div_rem   <= 16'(rem_shift - {1'b0, max_abs_norm});
                             next_quot = {div_quot[22:0], 1'b1};
                         end else begin
-                            div_rem   <= rem_shift;
+                            div_rem   <= rem_shift[15:0];
                             next_quot = {div_quot[22:0], 1'b0};
                         end
                         div_quot <= next_quot;
@@ -223,7 +223,9 @@ module rmsnorm_quant #(
                 // Phase 5: Stream out quantized INT8 activations [-127, 127]
                 S_EMIT: begin
                     if (!m_axis_tvalid || m_axis_tready) begin
+                        /* verilator lint_off UNUSEDSIGNAL */
                         logic signed [40:0] q_prod;
+                        /* verilator lint_on UNUSEDSIGNAL */
                         logic signed [24:0] q_shifted;
 
                         q_prod    = 41'(vec_buf[idx]) * $signed({17'd0, quant_mult_q16});

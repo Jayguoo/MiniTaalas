@@ -75,7 +75,7 @@ module gqa_attention #(
     logic signed [27:0] val_acc;
 
     // 17-cycle restoring divider for exact Q0.16 reciprocal: 65536 / sum_exp
-    logic [20:0] div_rem;
+    logic [19:0] div_rem;
     logic [16:0] div_quot;
     logic [4:0]  div_cnt;
     logic [15:0] sum_exp_inv;
@@ -213,7 +213,7 @@ module gqa_attention #(
 
                     if (pos_idx == cur_pos) begin
                         pos_idx  <= 8'd0;
-                        div_rem  <= 21'd0;
+                        div_rem  <= 20'd0;
                         div_quot <= 17'd65536;
                         div_cnt  <= 5'd17;
                         state    <= ST_DIV_SUM;
@@ -233,12 +233,12 @@ module gqa_attention #(
                         logic [20:0] rem_shift;
                         logic [16:0] next_quot;
 
-                        rem_shift = {div_rem[19:0], div_quot[16]};
+                        rem_shift = {div_rem, div_quot[16]};
                         if (rem_shift >= {1'b0, sum_exp}) begin
-                            div_rem   <= rem_shift - {1'b0, sum_exp};
+                            div_rem   <= 20'(rem_shift - {1'b0, sum_exp});
                             next_quot = {div_quot[15:0], 1'b1};
                         end else begin
-                            div_rem   <= rem_shift;
+                            div_rem   <= rem_shift[19:0];
                             next_quot = {div_quot[15:0], 1'b0};
                         end
                         div_quot <= next_quot;
