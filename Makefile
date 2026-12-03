@@ -24,7 +24,7 @@ include $(shell cocotb-config --makefiles)/Makefile.sim
 
 GOLDEN_DIR := $(PWD)/sim_build/golden_weights
 
-.PHONY: lint sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-golden sim-all weights bitstream program bringup
+.PHONY: lint sim-argmax sim-rmsnorm sim-gqa sim-e2e sim-golden sim-all weights bitstream program bringup lint-ddr3 sim-ddr3-loader mig-ip bitstream-ddr3-bringup
 lint:
 	verilator --lint-only -Wall -Irtl --top-module minitaalas_top \
 		rtl/bitlinear_mac16.sv \
@@ -72,3 +72,18 @@ bringup:
 
 clean::
 	@$(RM) -rf $(PWD)/sim_build
+
+lint-ddr3:
+	verilator --lint-only -Wall -Irtl --top-module axi_uart_ddr3_loader \
+		rtl/axi_uart_ddr3_loader.sv \
+		rtl/uart_rx_tx.sv
+
+sim-ddr3-loader:
+	$(MAKE) TOPLEVEL=axi_uart_ddr3_loader MODULE=test_ddr3_loader \
+		VERILOG_SOURCES="$(PWD)/rtl/axi_uart_ddr3_loader.sv"
+
+mig-ip:
+	vivado -mode batch -source scripts/build_mig_ip.tcl
+
+bitstream-ddr3-bringup:
+	vivado -mode batch -source scripts/build_ddr3_bringup.tcl
