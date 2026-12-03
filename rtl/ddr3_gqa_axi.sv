@@ -20,7 +20,7 @@ module ddr3_gqa_axi #(
     parameter int N_KV_HEADS      = 3,
     parameter int HEAD_DIM        = 64,
     parameter int MAX_SEQ_LEN     = 2048,
-    parameter logic [27:0] KV_BASE = 28'h0600_0000
+    parameter logic [27:0] KV_BASE = 28'h0C00_0000
 ) (
 /* verilator lint_on UNUSEDPARAM */
     input  logic               clk,

@@ -18,7 +18,7 @@ module ddr3_seq_axi #(
     parameter int NUM_LAYERS  = 30,
     parameter int VOCAB_SIZE  = 49152,
     parameter logic [27:0] HDR_BASE = 28'h0000_0000,
-    parameter logic [27:0] KV_BASE  = 28'h0600_0000
+    parameter logic [27:0] KV_BASE  = 28'h0C00_0000
 ) (
     input  logic        clk,
     input  logic        rst_n,

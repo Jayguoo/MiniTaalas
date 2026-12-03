@@ -107,12 +107,12 @@ module ddr3_seq_axi_tb_wrap #(
     end
 
     function automatic logic [127:0] read_mem(input logic [27:0] byte_addr);
-        if (byte_addr >= 28'h0600_0000) begin
+        if (byte_addr >= 28'h0C00_0000) begin
             /* verilator lint_off UNUSEDSIGNAL */
             logic [27:0] rel;
             /* verilator lint_on UNUSEDSIGNAL */
             logic [13:0] kv_idx;
-            rel      = byte_addr - 28'h0600_0000;
+            rel      = byte_addr - 28'h0C00_0000;
             kv_idx   = {rel[22:18], rel[12:4]};
             read_mem = mem_kv[kv_idx];
         end else begin
@@ -126,12 +126,12 @@ module ddr3_seq_axi_tb_wrap #(
 
     task automatic write_mem(input logic [27:0] byte_addr, input logic [127:0] data, input logic [15:0] wstrb);
         if (wstrb == 16'hFFFF) begin
-            if (byte_addr >= 28'h0600_0000) begin
+            if (byte_addr >= 28'h0C00_0000) begin
                 /* verilator lint_off UNUSEDSIGNAL */
                 logic [27:0] rel;
                 /* verilator lint_on UNUSEDSIGNAL */
                 logic [13:0] kv_idx;
-                rel           = byte_addr - 28'h0600_0000;
+                rel           = byte_addr - 28'h0C00_0000;
                 kv_idx        = {rel[22:18], rel[12:4]};
                 mem_kv[kv_idx] = data;
             end else begin
