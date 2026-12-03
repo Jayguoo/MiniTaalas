@@ -88,6 +88,11 @@ sim-uart-frac:
 		VERILOG_SOURCES="$(PWD)/rtl/uart_rx_tx.sv" \
 		EXTRA_ARGS="-Wall -GFRAC_BAUD=1 -GCLK_FREQ=81250000 -GBAUD_RATE=3000000"
 
+sim-ddr3-llm:
+	$(MAKE) TOPLEVEL=ddr3_seq_axi_tb_wrap MODULE=test_ddr3_llm \
+		VERILOG_SOURCES="$(PWD)/rtl/ddr3_axi_dma.sv $(PWD)/rtl/ddr3_q4_mac32.sv $(PWD)/rtl/ddr3_rmsnorm.sv $(PWD)/rtl/ddr3_rope.sv $(PWD)/rtl/ddr3_silu_mul.sv $(PWD)/rtl/ddr3_gqa_axi.sv $(PWD)/rtl/argmax_unit.sv $(PWD)/rtl/ddr3_seq_axi.sv $(PWD)/tb/ddr3_seq_axi_tb_wrap.sv" \
+		EXTRA_ARGS="-Wall -GNUM_LAYERS=2 -GVOCAB_SIZE=576"
+
 mig-ip:
 	vivado -mode batch -source scripts/build_mig_ip.tcl
 
