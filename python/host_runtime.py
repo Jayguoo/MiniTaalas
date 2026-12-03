@@ -1,8 +1,8 @@
-"""
-Interactive 3 Mbps UART host runtime for MiniTaalas on Digilent Arty A7-100T.
+﻿"""
+Interactive 2 Mbps UART host runtime for MiniTaalas on Digilent Arty A7-100T.
 Encodes a prompt with the 512-token BPE tokenizer, runs autoregressive token
-generation on the FPGA, decodes tokens live, and prints exact silicon tokens/sec
-measured by the on-chip 32-bit hardware cycle counter.
+generation on the FPGA, decodes multi-byte UTF-8 tokens cleanly, and prints
+exact silicon tokens/sec measured by the on-chip 32-bit hardware cycle counter.
 """
 
 import argparse
@@ -29,9 +29,11 @@ def step_fpga(ser: serial.Serial, token_id: int, pos: int) -> tuple[int, int]:
 
 def run_chat(port: str, baud: int, tokenizer_path: str, prompt: str, max_new_tokens: int, clk_mhz: float):
     tokenizer = None
+    eos_id = None
     if os.path.exists(tokenizer_path):
         from tokenizers import Tokenizer
         tokenizer = Tokenizer.from_file(tokenizer_path)
+        eos_id = tokenizer.token_to_id("<|endoftext|>")
         prompt_ids = tokenizer.encode(prompt).ids or [0]
     else:
         print(f"[Warn] Tokenizer not found at {tokenizer_path}; running raw token ID benchmark.")
@@ -57,20 +59,34 @@ def run_chat(port: str, baud: int, tokenizer_path: str, prompt: str, max_new_tok
     # 2. Autoregressive generation loop
     gen_cycles = 0
     gen_count = 0
+    prev_text = ""
     if tokenizer:
-        print(prompt, end="", flush=True)
+        prev_text = tokenizer.decode(generated_ids)
+        print(prev_text, end="", flush=True)
 
     for _ in range(max_new_tokens):
         if pos >= 255:
             break
+        if eos_id is not None and next_tok == eos_id:
+            break
+
         generated_ids.append(next_tok)
         if tokenizer:
-            print(tokenizer.decode([next_tok]), end="", flush=True)
+            full_text = tokenizer.decode(generated_ids)
+            delta = full_text[len(prev_text):]
+            if "\ufffd" not in delta:
+                print(delta, end="", flush=True)
+                prev_text = full_text
 
         next_tok, cyc = step_fpga(ser, next_tok, pos)
         gen_cycles += cyc
         gen_count += 1
         pos += 1
+
+    if tokenizer:
+        tail = tokenizer.decode(generated_ids)[len(prev_text):]
+        if tail:
+            print(tail, end="", flush=True)
 
     ser.close()
 
@@ -87,10 +103,10 @@ def run_chat(port: str, baud: int, tokenizer_path: str, prompt: str, max_new_tok
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", required=True, help="Serial port (e.g., COM4 or /dev/ttyUSB1)")
-    parser.add_argument("--baud", type=int, default=3_000_000)
+    parser.add_argument("--baud", type=int, default=2_000_000)
     parser.add_argument("--tokenizer", default="rtl_weights/tokenizer.json")
     parser.add_argument("--prompt", default="Once upon a time")
     parser.add_argument("--max-tokens", type=int, default=64)
-    parser.add_argument("--clk-mhz", type=float, default=100.0)
+    parser.add_argument("--clk-mhz", type=float, default=40.0)
     args = parser.parse_args()
     run_chat(args.port, args.baud, args.tokenizer, args.prompt, args.max_tokens, args.clk_mhz)

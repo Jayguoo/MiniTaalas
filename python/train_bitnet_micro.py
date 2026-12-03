@@ -1,4 +1,4 @@
-import argparse
+﻿import argparse
 import math
 import os
 import torch
@@ -12,42 +12,55 @@ import torch.nn.functional as F
 def weight_quant_ternary(w: torch.Tensor):
     """Maps FP32 master weights to {-1, 0, +1} via absmean scaling."""
     scale = 1.0 / w.abs().mean().clamp(min=1e-5)
-    w_scaled = w * scale
-    w_q = w_scaled.round().clamp(-1, 1)
+    w_q = (w * scale).round().clamp(-1, 1)
     w_ste = w + (w_q / scale - w).detach()
     return w_ste, w_q.to(torch.int8), (1.0 / scale)
 
 
 def activation_quant_int8(x: torch.Tensor):
-    """Per-token absmax quantization to [-127, 127]."""
-    scale = 127.0 / x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5)
+    """Per-token absmax quantization to [-127, 127] matching rmsnorm_quant.sv."""
+    amax = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5)
+    scale = 127.0 / amax
     x_q = (x * scale).round().clamp(-127, 127)
     x_ste = x + (x_q / scale - x).detach()
-    return x_ste, x_q.to(torch.int8), (1.0 / scale)
+    return x_ste, x_q.to(torch.int8), amax
 
 
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6):
+def fixed_q4_quant(x: torch.Tensor, scale: float = 16.0):
+    """Quantize to INT8 at fixed scale (Q4.4 for Q/K/V matching gqa_attention.sv)."""
+    x_q = (x * scale).round().clamp(-127, 127)
+    return x + (x_q / scale - x).detach()
+
+
+class RMSNormNoWeight(nn.Module):
+    """Parameterless RMSNorm matching rmsnorm_quant.sv (weight hardwired to 1.0)."""
+    def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        norm = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return norm * self.weight
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
 
 class BitLinear(nn.Module):
-    def __init__(self, in_features: int, out_features: int):
+    def __init__(self, in_features: int, out_features: int, use_norm: bool = True):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
+        self.use_norm = use_norm
         self.weight = nn.Parameter(torch.randn(out_features, in_features) * 0.02)
-        self.sub_ln = RMSNorm(in_features)
+        self.sub_ln = RMSNormNoWeight() if use_norm else None
+        self.last_amax = 1.0
 
     def forward(self, x):
-        x_norm = self.sub_ln(x)
-        x_q, _, _ = activation_quant_int8(x_norm)
+        if self.use_norm:
+            x_norm = self.sub_ln(x)
+            x_q, _, amax = activation_quant_int8(x_norm)
+            self.last_amax = float(amax.detach().mean().item())
+        else:
+            # Used for wo: input attn_out is already Q4 INT8 from gqa_attention.sv
+            x_q = fixed_q4_quant(x, scale=16.0)
+            self.last_amax = 127.0 / 16.0
         w_q, _, _ = weight_quant_ternary(self.weight)
         return F.linear(x_q, w_q)
 
@@ -63,19 +76,20 @@ class MicroBitBlock(nn.Module):
         self.head_dim = d_model // n_heads
         self.rep = n_heads // n_kv_heads
 
-        self.wq = BitLinear(d_model, n_heads * self.head_dim)
-        self.wk = BitLinear(d_model, n_kv_heads * self.head_dim)
-        self.wv = BitLinear(d_model, n_kv_heads * self.head_dim)
-        self.wo = BitLinear(d_model, d_model)
+        self.wq = BitLinear(d_model, n_heads * self.head_dim, use_norm=True)
+        self.wk = BitLinear(d_model, n_kv_heads * self.head_dim, use_norm=True)
+        self.wv = BitLinear(d_model, n_kv_heads * self.head_dim, use_norm=True)
+        self.wo = BitLinear(d_model, d_model, use_norm=False)  # RTL feeds attn_out directly
 
-        self.w_up = BitLinear(d_model, ffn_dim)
-        self.w_down = BitLinear(ffn_dim, d_model)
+        self.w_up = BitLinear(d_model, ffn_dim, use_norm=True)
+        self.w_down = BitLinear(ffn_dim, d_model, use_norm=True)
 
     def forward(self, x):
         B, T, C = x.shape
-        q = self.wq(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.wk(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.wv(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        # Clamp Q/K/V to Q4.4 INT8 range [-7.9375, +7.9375] matching gqa_attention.sv
+        q = fixed_q4_quant(self.wq(x), 16.0).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
+        k = fixed_q4_quant(self.wk(x), 16.0).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = fixed_q4_quant(self.wv(x), 16.0).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
         k = k.repeat_interleave(self.rep, dim=1)
         v = v.repeat_interleave(self.rep, dim=1)
@@ -99,8 +113,8 @@ class MicroBitLlama(nn.Module):
         self.tok_emb = nn.Embedding(vocab_size, d_model)
         self.pos_emb = nn.Embedding(256, d_model)
         self.blocks = nn.ModuleList([MicroBitBlock(d_model=d_model) for _ in range(n_layers)])
-        self.norm_out = RMSNorm(d_model)
-        self.lm_head = BitLinear(d_model, vocab_size)
+        # Single RMSNorm before lm_head (inside BitLinear.sub_ln), matching OP_FINAL_NORM
+        self.lm_head = BitLinear(d_model, vocab_size, use_norm=True)
 
     def forward(self, idx):
         B, T = idx.shape
@@ -108,11 +122,11 @@ class MicroBitLlama(nn.Module):
         x = self.tok_emb(idx) + self.pos_emb(pos)
         for blk in self.blocks:
             x = blk(x)
-        return self.lm_head(self.norm_out(x))
+        return self.lm_head(x)
 
 
 # ==========================================
-# 3. Unified 128-Bit BRAM & Per-Layer Scale Exporter
+# 3. Unified 128-Bit BRAM & Calibrated Scale Exporter
 # ==========================================
 def pack_16_ternary(vals: list[int]) -> int:
     code_map = {1: 0b01, 0: 0b00, -1: 0b11}
@@ -122,13 +136,19 @@ def pack_16_ternary(vals: list[int]) -> int:
     return word
 
 
-def pack_bitlinear_128b(module: BitLinear) -> tuple[list[str], int]:
-    """
-    Pack ternary weights for 4x parallel bitlinear_mac16 engines (64 weights / 128-bit word).
-    Layout: row_group (4 rows) -> beat (16 cols) -> {row+3[31:0], row+2[31:0], row+1[31:0], row+0[31:0]}.
-    Also returns a packed 32-bit fixed-point scale word: {11'b0, shift[4:0], quant_scale[15:0]}.
-    """
-    _, w_q, w_scale = weight_quant_ternary(module.weight.data.cpu())
+def encode_scale_word(eff_scale: float) -> int:
+    eff_scale = max(float(eff_scale), 1e-6)
+    shift = 16
+    while eff_scale * (1 << shift) < 4096 and shift < 28:
+        shift += 1
+    while eff_scale * (1 << shift) > 65535 and shift > 0:
+        shift -= 1
+    quant_scale = max(1, min(65535, int(round(eff_scale * (1 << shift)))))
+    return ((shift & 0x1F) << 16) | (quant_scale & 0xFFFF)
+
+
+def pack_bitlinear_128b(module: BitLinear, eff_scale: float) -> tuple[list[str], int]:
+    _, w_q, _ = weight_quant_ternary(module.weight.data.cpu())
     out_f, in_f = w_q.shape
     assert out_f % 4 == 0 and in_f % 16 == 0, f"Shape {w_q.shape} not aligned to 4x16"
 
@@ -142,44 +162,91 @@ def pack_bitlinear_128b(module: BitLinear) -> tuple[list[str], int]:
             w3 = pack_16_ternary(w_list[r + 3][b : b + 16])
             words_128.append(f"{w3:08x}{w2:08x}{w1:08x}{w0:08x}")
 
-    # Calibrate per-layer fixed-point (quant_scale, shift) to preserve dynamic range
-    eff_scale = max(float(w_scale), 1e-4)
-    shift = 16
-    while eff_scale * (1 << shift) < 4096 and shift < 24:
-        shift += 1
-    while eff_scale * (1 << shift) > 65535 and shift > 4:
-        shift -= 1
-    quant_scale = max(1, min(65535, int(round(eff_scale * (1 << shift)))))
-    scale_word = ((shift & 0x1F) << 16) | (quant_scale & 0xFFFF)
-
-    return words_128, scale_word
+    return words_128, encode_scale_word(eff_scale)
 
 
-def export_int8_table(tensor: torch.Tensor, path: str):
-    """Quantize FP32 embedding matrix symmetrically to INT8 and write 1 byte/line hex."""
+def export_int8_table(tensor: torch.Tensor, scale: float, path: str):
     t = tensor.detach().cpu()
-    scale = 127.0 / t.abs().max().clamp(min=1e-5)
     q = (t * scale).round().clamp(-127, 127).to(torch.int8).flatten().tolist()
     with open(path, "w") as f:
         for val in q:
             f.write(f"{val & 0xFF:02x}\n")
 
 
-def export_to_mem(model: MicroBitLlama, out_dir="rtl_weights"):
-    os.makedirs(out_dir, exist_ok=True)
+@torch.no_grad()
+def calibrate_activations(model: MicroBitLlama, calib_tokens: torch.Tensor | None):
+    """Measure mean per-layer activation amax and FFN-up peak for exact scales.mem."""
+    model.eval()
+    device = next(model.parameters()).device
+    if calib_tokens is None:
+        calib_tokens = torch.randint(0, 512, (8, 64), device=device)
+    else:
+        calib_tokens = calib_tokens.to(device)
 
-    # 1. Unified 128-bit contiguous weight ROM matching layer_sequencer.sv offset map:
-    #    Per layer: wq(256), wk(128), wv(128), wo(256), w_up(768), w_down(768) = 2,304 words
-    #    4 layers = 9,216 words + lm_head(1,024 words) = 10,240 words (160 KB)
+    up_peaks = [1.0] * len(model.blocks)
+    hooks = []
+    for idx, blk in enumerate(model.blocks):
+        def _make_hook(i):
+            def _hook(_mod, _inp, out):
+                up_peaks[i] = max(up_peaks[i], float(F.relu(out).amax().item()))
+            return _hook
+        hooks.append(blk.w_up.register_forward_hook(_make_hook(idx)))
+
+    _ = model(calib_tokens)
+    for h in hooks:
+        h.remove()
+    return up_peaks
+
+
+def export_to_mem(model: MicroBitLlama, out_dir="rtl_weights", calib_tokens: torch.Tensor | None = None):
+    os.makedirs(out_dir, exist_ok=True)
+    up_peaks = calibrate_activations(model, calib_tokens)
+
+    # Shared INT8 scale for tok_emb + pos_emb so resid_hw = S_emb * x_fp32
+    emb_max = max(
+        float(model.tok_emb.weight.detach().abs().max().item()),
+        float(model.pos_emb.weight.detach().abs().max().item()),
+        1e-5,
+    )
+    s_emb = 127.0 / emb_max
+
     unified_words = []
     scale_words = []
-    for blk in model.blocks:
-        for proj in (blk.wq, blk.wk, blk.wv, blk.wo, blk.w_up, blk.w_down):
-            w128, sc = pack_bitlinear_128b(proj)
+    for lyr_idx, blk in enumerate(model.blocks):
+        # 1) Q, K, V: target Q4.4 INT8 (scale = 16.0)
+        for proj in (blk.wq, blk.wk, blk.wv):
+            _, _, w_scale = weight_quant_ternary(proj.weight.data.cpu())
+            eff = 16.0 * (proj.last_amax / 127.0) * float(w_scale)
+            w128, sc = pack_bitlinear_128b(proj, eff)
             unified_words.extend(w128)
             scale_words.append(sc)
 
-    lm_w128, lm_sc = pack_bitlinear_128b(model.lm_head)
+        # 2) O: input is Q4.4 attn_out (scale 16.0), target is resid_hw (scale s_emb)
+        _, _, w_scale = weight_quant_ternary(blk.wo.weight.data.cpu())
+        eff = (s_emb / 16.0) * float(w_scale)
+        w128, sc = pack_bitlinear_128b(blk.wo, eff)
+        unified_words.extend(w128)
+        scale_words.append(sc)
+
+        # 3) FFN_UP: target peak ~140 so ReLU^2 stays under INT16 max (181^2 = 32761)
+        _, _, w_scale = weight_quant_ternary(blk.w_up.weight.data.cpu())
+        s_up = 140.0 / max(up_peaks[lyr_idx], 1e-3)
+        eff = s_up * (blk.w_up.last_amax / 127.0) * float(w_scale)
+        w128, sc = pack_bitlinear_128b(blk.w_up, eff)
+        unified_words.extend(w128)
+        scale_words.append(sc)
+
+        # 4) FFN_DOWN: input is RMSNorm(ffn_hid), target is resid_hw (scale s_emb)
+        _, _, w_scale = weight_quant_ternary(blk.w_down.weight.data.cpu())
+        eff = s_emb * (blk.w_down.last_amax / 127.0) * float(w_scale)
+        w128, sc = pack_bitlinear_128b(blk.w_down, eff)
+        unified_words.extend(w128)
+        scale_words.append(sc)
+
+    # 5) LM_HEAD: argmax is scale-invariant; scale by 256 so integer truncation won't tie logits
+    _, _, lm_w_scale = weight_quant_ternary(model.lm_head.weight.data.cpu())
+    lm_eff = 256.0 * (model.lm_head.last_amax / 127.0) * float(lm_w_scale)
+    lm_w128, lm_sc = pack_bitlinear_128b(model.lm_head, lm_eff)
     unified_words.extend(lm_w128)
     scale_words.append(lm_sc)
 
@@ -188,45 +255,54 @@ def export_to_mem(model: MicroBitLlama, out_dir="rtl_weights"):
     with open(unified_path, "w") as f:
         f.write("\n".join(unified_words) + "\n")
 
-    # Pad scales ROM to 32 words (default 1/16 = 0x00101000)
     while len(scale_words) < 32:
         scale_words.append(0x00101000)
     scales_path = os.path.join(out_dir, "scales.mem")
     with open(scales_path, "w") as f:
         f.write("\n".join(f"{w:08x}" for w in scale_words) + "\n")
 
-    # 2. Token (64 KB) & Positional (32 KB) INT8 Embedding ROMs
     tok_path = os.path.join(out_dir, "tok_emb.mem")
     pos_path = os.path.join(out_dir, "pos_emb.mem")
-    export_int8_table(model.tok_emb.weight, tok_path)
-    export_int8_table(model.pos_emb.weight, pos_path)
+    export_int8_table(model.tok_emb.weight, s_emb, tok_path)
+    export_int8_table(model.pos_emb.weight, s_emb, pos_path)
 
     print(f"Exported unified 128b weights -> {unified_path} ({len(unified_words)} words, {len(unified_words)*16/1024:.1f} KB)")
-    print(f"Exported per-layer scales     -> {scales_path} (25 active projections, 32 words)")
-    print(f"Exported token emb            -> {tok_path} (64.0 KB)")
-    print(f"Exported pos emb              -> {pos_path} (32.0 KB)")
+    print(f"Exported calibrated scales    -> {scales_path} (s_emb={s_emb:.2f}, 25 active projections)")
+    print(f"Exported token/pos emb        -> {tok_path}, {pos_path} (shared scale)")
 
 
 # ==========================================
 # 4. TinyStories BPE + QAT Training Loop
 # ==========================================
+def clean_story_text(s: str) -> str:
+    """Fix double-encoded UTF-8 mojibake and curly quotes in TinyStories."""
+    replacements = {
+        "\u00e2\u20ac\u0153": '"', "\u00e2\u20ac\u009d": '"', "\u00e2\u20ac\u2122": "'",
+        "\u00e2\u20ac\u02dc": "'", "\u00e2\u20ac\u201d": "-", "\u00e2\u20ac\u201c": "-",
+        "â€œ": '"', "â€\x9d": '"', "â€™": "'", "â€˜": "'", "â€”": "-", "â€“": "-", "â€": '"',
+        "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'", "\u2014": "-", "\u2013": "-",
+    }
+    for k, v in replacements.items():
+        s = s.replace(k, v)
+    return s.encode("ascii", errors="ignore").decode("ascii")
+
+
 def train_tinystories(model: MicroBitLlama, out_dir: str, max_stories: int, steps: int, batch_size: int, seq_len: int, lr: float):
     from datasets import load_dataset
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
     os.makedirs(out_dir, exist_ok=True)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Training BitNet b1.58 Micro-Llama on {device} using roneneldan/TinyStories...")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Training MicroBitLlama on {device} for {steps} steps...")
 
     ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
     stories = []
     for i, row in enumerate(ds):
-        stories.append(row["text"])
+        stories.append(clean_story_text(row["text"]))
         if i + 1 >= max_stories:
             break
-    print(f"Loaded {len(stories):,} stories.")
+    print(f"Loaded & cleaned {len(stories):,} stories.")
 
-    # Train 512-token Byte-Level BPE tokenizer
     tok_json = os.path.join(out_dir, "tokenizer.json")
     tokenizer = Tokenizer(models.BPE())
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -234,7 +310,7 @@ def train_tinystories(model: MicroBitLlama, out_dir: str, max_stories: int, step
     trainer = trainers.BpeTrainer(vocab_size=512, special_tokens=["<|endoftext|>"])
     tokenizer.train_from_iterator(stories, trainer=trainer)
     tokenizer.save(tok_json)
-    print(f"Saved 512-vocab BPE tokenizer -> {tok_json}")
+    print(f"Saved 512-vocab ASCII BPE tokenizer -> {tok_json}")
 
     eos_id = tokenizer.token_to_id("<|endoftext|>")
     all_ids = []
@@ -263,14 +339,13 @@ def train_tinystories(model: MicroBitLlama, out_dir: str, max_stories: int, step
         optimizer.step()
         scheduler.step()
 
-        if step % 100 == 0 or step == 1:
+        if step % 200 == 0 or step == 1:
             print(f"Step {step:4d}/{steps} | Loss: {loss.item():.4f} | LR: {scheduler.get_last_lr()[0]:.6f}")
 
     ckpt_path = os.path.join(out_dir, "minitaalas_qat.pt")
     torch.save(model.state_dict(), ckpt_path)
     print(f"Saved PyTorch checkpoint -> {ckpt_path}")
 
-    # Quick greedy sample
     model.eval()
     prompt = "Once upon a time"
     ids = tokenizer.encode(prompt).ids
@@ -280,9 +355,13 @@ def train_tinystories(model: MicroBitLlama, out_dir: str, max_stories: int, step
             logits = model(ctx[:, -256:])
             next_id = logits[:, -1, :].argmax(dim=-1, keepdim=True)
             ctx = torch.cat([ctx, next_id], dim=1)
-    print("\n=== Sample Generation ===")
+    print("\n=== PyTorch Sample Generation ===")
     print(tokenizer.decode(ctx[0].tolist()))
-    print("=========================\n")
+    print("=================================\n")
+
+    # Return a small calibration batch for exact scales.mem export
+    ix = torch.randint(0, len(data) - seq_len - 1, (16,))
+    return torch.stack([data[i : i + seq_len] for i in ix])
 
 
 if __name__ == "__main__":
@@ -290,7 +369,7 @@ if __name__ == "__main__":
     parser.add_argument("--train", action="store_true", help="Run TinyStories QAT training before exporting .mem files")
     parser.add_argument("--out-dir", default="rtl_weights")
     parser.add_argument("--max-stories", type=int, default=20000)
-    parser.add_argument("--steps", type=int, default=1500)
+    parser.add_argument("--steps", type=int, default=2500)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-3)
@@ -300,7 +379,8 @@ if __name__ == "__main__":
     params = sum(p.numel() for p in model.parameters())
     print(f"Total Parameters: {params:,}")
 
+    calib = None
     if args.train:
-        train_tinystories(model, args.out_dir, args.max_stories, args.steps, args.batch_size, args.seq_len, args.lr)
+        calib = train_tinystories(model, args.out_dir, args.max_stories, args.steps, args.batch_size, args.seq_len, args.lr)
 
-    export_to_mem(model, out_dir=args.out_dir)
+    export_to_mem(model, out_dir=args.out_dir, calib_tokens=calib)

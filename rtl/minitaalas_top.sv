@@ -9,8 +9,8 @@
 `timescale 1ns / 1ps
 
 module minitaalas_top #(
-    parameter int    CLK_FREQ     = 100_000_000,
-    parameter int    BAUD_RATE    = 3_000_000,
+    parameter int    CLK_FREQ     = 40_000_000,
+    parameter int    BAUD_RATE    = 2_000_000,
     parameter string WEIGHT_FILE  = "",
     parameter string TOK_EMB_FILE = "",
     parameter string POS_EMB_FILE = "",
@@ -22,9 +22,46 @@ module minitaalas_top #(
     output logic       uart_rxd_out, // TX to FTDI USB-UART (D10)
     output logic [3:0] led           // Status & heartbeat LEDs
 );
+    // ------------------------------------------------------------------------
+    // 0. Clock Synthesis: 100 MHz Board Oscillator -> 40 MHz Core Clock
+    // ------------------------------------------------------------------------
+    logic mmcm_clkfb, mmcm_clkout0, mmcm_locked;
+    logic core_clk;
+
+    MMCME2_BASE #(
+        .BANDWIDTH        ("OPTIMIZED"),
+        .CLKFBOUT_MULT_F  (8.0),      // 100 MHz * 8 = 800 MHz VCO
+        .CLKIN1_PERIOD    (10.0),     // 100 MHz input clock
+        .CLKOUT0_DIVIDE_F (20.0),     // 800 MHz / 20 = 40 MHz core_clk
+        .DIVCLK_DIVIDE    (1)
+    ) u_mmcm (
+        .CLKOUT0   (mmcm_clkout0),
+        .CLKOUT0B  (),
+        .CLKOUT1   (),
+        .CLKOUT1B  (),
+        .CLKOUT2   (),
+        .CLKOUT2B  (),
+        .CLKOUT3   (),
+        .CLKOUT3B  (),
+        .CLKOUT4   (),
+        .CLKOUT5   (),
+        .CLKOUT6   (),
+        .CLKFBOUT  (mmcm_clkfb),
+        .CLKFBOUTB (),
+        .LOCKED    (mmcm_locked),
+        .CLKIN1    (clk),
+        .PWRDWN    (1'b0),
+        .RST       (btn_rst),
+        .CLKFBIN   (mmcm_clkfb)
+    );
+
+    BUFG u_bufg_core (
+        .I (mmcm_clkout0),
+        .O (core_clk)
+    );
 
     localparam int RX_TIMEOUT_CLKS = CLK_FREQ / 100; // 10 ms framing watchdog
-    wire rst_n = ~btn_rst;
+    wire rst_n = (~btn_rst) & mmcm_locked;
 
     // ------------------------------------------------------------------------
     // 1. High-Speed UART Transceiver
@@ -39,7 +76,7 @@ module minitaalas_top #(
         .CLK_FREQ  (CLK_FREQ),
         .BAUD_RATE (BAUD_RATE)
     ) u_uart (
-        .clk      (clk),
+        .clk      (core_clk),
         .rst_n    (rst_n),
         .rx       (uart_txd_in),
         .tx       (uart_rxd_out),
@@ -64,7 +101,7 @@ module minitaalas_top #(
         .INIT_FILE    (WEIGHT_FILE),
         .PLUSARG_NAME ("WEIGHT_FILE")
     ) u_wrom_unified (
-        .clk  (clk),
+        .clk  (core_clk),
         .en   (wrom_en),
         .addr (wrom_addr),
         .dout (wrom_dout)
@@ -83,7 +120,7 @@ module minitaalas_top #(
         .INIT_FILE    (TOK_EMB_FILE),
         .PLUSARG_NAME ("TOK_EMB_FILE")
     ) u_tok_emb (
-        .clk  (clk),
+        .clk  (core_clk),
         .en   (emb_re),
         .addr (tok_emb_addr),
         .dout (tok_emb_dout_u)
@@ -96,7 +133,7 @@ module minitaalas_top #(
         .INIT_FILE    (POS_EMB_FILE),
         .PLUSARG_NAME ("POS_EMB_FILE")
     ) u_pos_emb (
-        .clk  (clk),
+        .clk  (core_clk),
         .en   (emb_re),
         .addr (pos_emb_addr),
         .dout (pos_emb_dout_u)
@@ -116,7 +153,7 @@ module minitaalas_top #(
         .PLUSARG_NAME ("SCALES_FILE"),
         .DEFAULT_VAL  (32'h0010_1000)
     ) u_scales_rom (
-        .clk  (clk),
+        .clk  (core_clk),
         .en   (1'b1),
         .addr (scale_addr),
         .dout (scale_dout)
@@ -148,7 +185,7 @@ module minitaalas_top #(
                 .ACT_WIDTH (8),
                 .ACC_WIDTH (24)
             ) u_mac (
-                .clk           (clk),
+                .clk           (core_clk),
                 .rst_n         (rst_n),
                 .clear_acc     (mac_clear),
                 .last_beat     (mac_last),
@@ -180,7 +217,7 @@ module minitaalas_top #(
         .IN_WIDTH  (16),
         .OUT_WIDTH (8)
     ) u_rmsnorm (
-        .clk           (clk),
+        .clk           (core_clk),
         .rst_n         (rst_n),
         .mode_ffn_384  (norm_mode_384),
         .s_axis_tvalid (norm_s_valid),
@@ -228,7 +265,7 @@ module minitaalas_top #(
         .HEAD_DIM    (32),
         .DATA_WIDTH  (8)
     ) u_kv_cache (
-        .clk       (clk),
+        .clk       (core_clk),
         .we        (kv_we),
         .wr_layer  (kv_wr_layer),
         .wr_pos    (kv_wr_pos),
@@ -253,7 +290,7 @@ module minitaalas_top #(
         .HEAD_DIM    (32),
         .DATA_WIDTH  (8)
     ) u_gqa (
-        .clk          (clk),
+        .clk          (core_clk),
         .rst_n        (rst_n),
         .start        (gqa_start),
         .layer_idx    (gqa_layer_idx),
@@ -290,7 +327,7 @@ module minitaalas_top #(
         .VOCAB_SIZE  (512),
         .LOGIT_WIDTH (24)
     ) u_argmax (
-        .clk         (clk),
+        .clk         (core_clk),
         .rst_n       (rst_n),
         .s_valid     (argmax_s_valid),
         .s_first     (argmax_s_first),
@@ -318,7 +355,7 @@ module minitaalas_top #(
         .VOCAB_SIZE  (512),
         .MAX_SEQ_LEN (256)
     ) u_seq (
-        .clk               (clk),
+        .clk               (core_clk),
         .rst_n             (rst_n),
         .start_token       (seq_start),
         .in_token_id       (seq_in_token),
@@ -396,7 +433,7 @@ module minitaalas_top #(
     logic        rx_toggle;
     logic        done_toggle;
 
-    always_ff @(posedge clk or negedge rst_n) begin
+    always_ff @(posedge core_clk or negedge rst_n) begin
         if (!rst_n) begin
             h_state         <= H_RECV;
             rx_idx          <= 2'd0;
@@ -488,7 +525,7 @@ module minitaalas_top #(
         end
     end
 
-    assign led[0] = heartbeat[25];
+    assign led[0] = heartbeat[24];
     assign led[1] = (h_state == H_RUN);
     assign led[2] = rx_toggle;
     assign led[3] = done_toggle;
