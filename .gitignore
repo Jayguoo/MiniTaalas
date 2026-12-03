@@ -41,3 +41,7 @@ vivado_project/
 Thumbs.db
 .vscode/
 .idea/
+
+build/
+clockInfo.txt
+tight_setup_hold_pins.txt
