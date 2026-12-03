@@ -1,5 +1,5 @@
 ﻿"""
-Interactive 2 Mbps UART host runtime for MiniTaalas on Digilent Arty A7-100T.
+Interactive 3 Mbps UART host runtime for MiniTaalas on Digilent Arty A7-100T.
 Supports unlimited streaming within the trained positional window (0..127) via
 sliding-window KV-cache refresh and clean story resets on <|endoftext|>.
 """
@@ -132,14 +132,14 @@ def run_chat(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", required=True, help="Serial port (e.g., COM4 or /dev/ttyUSB1)")
-    parser.add_argument("--baud", type=int, default=2_000_000)
+    parser.add_argument("--baud", type=int, default=3_000_000)
     parser.add_argument("--tokenizer", default="rtl_weights/tokenizer.json")
     parser.add_argument("--prompt", default="Once upon a time")
     parser.add_argument("--max-tokens", type=int, default=0, help="0 = unlimited (Ctrl+C to stop)")
     parser.add_argument("--max-ctx", type=int, default=127, help="Max trained pos_emb index (127 for seq_len=128)")
     parser.add_argument("--window-keep", type=int, default=64, help="Recent tokens kept on KV-cache slide")
     parser.add_argument("--stop-on-eos", action="store_true", help="Stop at <|endoftext|> instead of starting a new story")
-    parser.add_argument("--clk-mhz", type=float, default=40.0)
+    parser.add_argument("--clk-mhz", type=float, default=100.0)
     args = parser.parse_args()
     run_chat(
         args.port,
