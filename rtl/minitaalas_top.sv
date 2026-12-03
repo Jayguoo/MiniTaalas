@@ -86,6 +86,7 @@ module minitaalas_top #(
     ) u_uart (
         .clk      (core_clk),
         .rst_n    (rst_n),
+        .baud_hz  (28'(BAUD_RATE)),
         .rx       (uart_txd_in),
         .tx       (uart_rxd_out),
         .rx_valid (rx_valid),

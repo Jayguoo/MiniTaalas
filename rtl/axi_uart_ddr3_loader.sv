@@ -12,10 +12,12 @@
 `timescale 1ns / 1ps
 
 module axi_uart_ddr3_loader #(
-    parameter int CLK_FREQ   = 81_250_000,
-    parameter int ADDR_WIDTH = 28,
-    parameter int DATA_WIDTH = 128,
-    parameter int ID_WIDTH   = 4
+    parameter int CLK_FREQ         = 81_250_000,
+    parameter int DEFAULT_BAUD     = 3_000_000,
+    parameter int BAUD_REVERT_CLKS = 2 * CLK_FREQ,
+    parameter int ADDR_WIDTH       = 28,
+    parameter int DATA_WIDTH       = 128,
+    parameter int ID_WIDTH         = 4
 ) (
     input  logic                    clk,
     input  logic                    rst_n,
@@ -23,6 +25,7 @@ module axi_uart_ddr3_loader #(
     input  logic                    init_calib_complete,
     input  logic                    mmcm_locked,
     output logic                    busy,
+    output logic [27:0]             baud_hz_out,
 
     // UART Byte Streams
     input  logic                    rx_valid,
@@ -91,12 +94,13 @@ module axi_uart_ddr3_loader #(
     output logic                    m_axi_rready
 );
 
-    localparam logic [7:0] SYNC_REQ  = 8'hA5;
-    localparam logic [7:0] SYNC_RESP = 8'h5A;
-    localparam logic [7:0] CMD_PING  = 8'h01;
-    localparam logic [7:0] CMD_WRITE = 8'h02;
-    localparam logic [7:0] CMD_READ  = 8'h03;
-    localparam logic [7:0] CMD_STEP  = 8'h04;
+    localparam logic [7:0] SYNC_REQ     = 8'hA5;
+    localparam logic [7:0] SYNC_RESP    = 8'h5A;
+    localparam logic [7:0] CMD_PING     = 8'h01;
+    localparam logic [7:0] CMD_WRITE    = 8'h02;
+    localparam logic [7:0] CMD_READ     = 8'h03;
+    localparam logic [7:0] CMD_STEP     = 8'h04;
+    localparam logic [7:0] CMD_SET_BAUD = 8'h05;
     localparam int         RX_TIMEOUT_CLKS = CLK_FREQ; // 1.0 s framing watchdog
 
     typedef enum logic [3:0] {
@@ -111,7 +115,8 @@ module axi_uart_ddr3_loader #(
         ST_RD_AXI_R,
         ST_RD_TX_BEAT,
         ST_INFER_WAIT,
-        ST_TX_RESP
+        ST_TX_RESP,
+        ST_BAUD_GUARD
     } state_t;
 
     state_t state;
@@ -134,6 +139,10 @@ module axi_uart_ddr3_loader #(
     logic [2:0]            resp_len_m1;
     logic [7:0]            resp_buf [0:7];
     logic [31:0]           wdt_cnt;
+    logic [27:0]           pending_baud;
+    logic                  baud_switch_pending;
+    logic [7:0]            baud_guard_cnt;
+    logic [31:0]           baud_idle_cnt;
 
     // 32-byte RX FIFO so DDR3 refresh/write latency never drops UART bytes
     (* ram_style = "distributed" *) logic [7:0] rx_fifo [0:31];
@@ -215,21 +224,26 @@ module axi_uart_ddr3_loader #(
             w_done          <= 1'b0;
             tx_hdr_idx      <= 1'b0;
             resp_idx        <= '0;
-            resp_len_m1     <= '0;
-            wdt_cnt         <= '0;
-            rx_wr_ptr       <= '0;
-            rx_rd_ptr       <= '0;
-            rx_count        <= '0;
-            tx_valid        <= 1'b0;
-            tx_data         <= '0;
-            infer_req_valid <= 1'b0;
-            infer_req_token <= '0;
-            infer_req_pos   <= '0;
-            m_axi_awvalid   <= 1'b0;
-            m_axi_wvalid    <= 1'b0;
-            m_axi_bready    <= 1'b0;
-            m_axi_arvalid   <= 1'b0;
-            m_axi_rready    <= 1'b0;
+            resp_len_m1         <= '0;
+            wdt_cnt             <= '0;
+            baud_hz_out         <= 28'(DEFAULT_BAUD);
+            pending_baud        <= 28'(DEFAULT_BAUD);
+            baud_switch_pending <= 1'b0;
+            baud_guard_cnt      <= '0;
+            baud_idle_cnt       <= '0;
+            rx_wr_ptr           <= '0;
+            rx_rd_ptr           <= '0;
+            rx_count            <= '0;
+            tx_valid            <= 1'b0;
+            tx_data             <= '0;
+            infer_req_valid     <= 1'b0;
+            infer_req_token     <= '0;
+            infer_req_pos       <= '0;
+            m_axi_awvalid       <= 1'b0;
+            m_axi_wvalid        <= 1'b0;
+            m_axi_bready        <= 1'b0;
+            m_axi_arvalid       <= 1'b0;
+            m_axi_rready        <= 1'b0;
             for (int k = 0; k < 6; k++) begin
                 hdr_buf[k] <= '0;
             end
@@ -265,6 +279,16 @@ module axi_uart_ddr3_loader #(
                 wdt_cnt <= wdt_cnt + 32'd1;
             end
 
+            // High-baud safety watchdog: revert to DEFAULT_BAUD after prolonged idle
+            if (state != ST_WAIT_SYNC || baud_hz_out == 28'(DEFAULT_BAUD)) begin
+                baud_idle_cnt <= '0;
+            end else if (baud_idle_cnt >= BAUD_REVERT_CLKS) begin
+                baud_idle_cnt <= '0;
+                baud_hz_out   <= 28'(DEFAULT_BAUD);
+            end else begin
+                baud_idle_cnt <= baud_idle_cnt + 32'd1;
+            end
+
             case (state)
                 ST_WAIT_SYNC: begin
                     m_axi_awvalid <= 1'b0;
@@ -293,7 +317,7 @@ module axi_uart_ddr3_loader #(
                                 resp_len_m1 <= 3'd5;
                                 state       <= ST_TX_RESP;
                             end
-                            CMD_WRITE, CMD_READ, CMD_STEP: begin
+                            CMD_WRITE, CMD_READ, CMD_STEP, CMD_SET_BAUD: begin
                                 state <= ST_GET_HDR;
                             end
                             default: state <= ST_WAIT_SYNC;
@@ -309,6 +333,28 @@ module axi_uart_ddr3_loader #(
                             infer_req_token <= {hdr_buf[0], hdr_buf[1]};
                             infer_req_pos   <= {hdr_buf[2], fifo_data};
                             state           <= ST_INFER_WAIT;
+                        end else if (cmd_reg == CMD_SET_BAUD && hdr_idx == 3'd3) begin
+                            logic [31:0] req_baud;
+                            logic [27:0] clamped_baud;
+                            req_baud = {hdr_buf[0], hdr_buf[1], hdr_buf[2], fifo_data};
+                            if (req_baud < 32'd115_200) begin
+                                clamped_baud = 28'd115_200;
+                            end else if (req_baud > 32'd12_000_000) begin
+                                clamped_baud = 28'd12_000_000;
+                            end else begin
+                                clamped_baud = req_baud[27:0];
+                            end
+                            pending_baud        <= clamped_baud;
+                            baud_switch_pending <= 1'b1;
+                            resp_buf[0]         <= SYNC_RESP;
+                            resp_buf[1]         <= CMD_SET_BAUD;
+                            resp_buf[2]         <= {4'd0, clamped_baud[27:24]};
+                            resp_buf[3]         <= clamped_baud[23:16];
+                            resp_buf[4]         <= clamped_baud[15:8];
+                            resp_buf[5]         <= clamped_baud[7:0];
+                            resp_idx            <= 3'd0;
+                            resp_len_m1         <= 3'd5;
+                            state               <= ST_TX_RESP;
                         end else if ((cmd_reg == CMD_WRITE || cmd_reg == CMD_READ) && hdr_idx == 3'd5) begin
                             cur_addr <= {hdr_buf[0][3:0], hdr_buf[1], hdr_buf[2], hdr_buf[3][7:4], 4'd0};
                             beat_rem <= {hdr_buf[4], fifo_data};
@@ -473,9 +519,27 @@ module axi_uart_ddr3_loader #(
                         tx_valid <= 1'b1;
                         tx_data  <= resp_buf[resp_idx];
                         if (resp_idx == resp_len_m1) begin
-                            state <= ST_WAIT_SYNC;
+                            if (baud_switch_pending) begin
+                                baud_switch_pending <= 1'b0;
+                                baud_guard_cnt      <= 8'd0;
+                                state               <= ST_BAUD_GUARD;
+                            end else begin
+                                state <= ST_WAIT_SYNC;
+                            end
                         end else begin
                             resp_idx <= resp_idx + 3'd1;
+                        end
+                    end
+                end
+
+                // Wait for last response byte's stop bit to clear UART TX before switching baud
+                ST_BAUD_GUARD: begin
+                    if (!tx_valid && tx_ready) begin
+                        if (baud_guard_cnt >= 8'd64) begin
+                            baud_hz_out <= pending_baud;
+                            state       <= ST_WAIT_SYNC;
+                        end else begin
+                            baud_guard_cnt <= baud_guard_cnt + 8'd1;
                         end
                     end
                 end

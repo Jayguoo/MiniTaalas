@@ -18,13 +18,66 @@ CMD_PING = 0x01
 CMD_WRITE = 0x02
 CMD_READ = 0x03
 CMD_STEP = 0x04
+CMD_SET_BAUD = 0x05
+DEFAULT_BAUD = 3_000_000
 
 
 def open_uart(port: str, baud: int, timeout: float = 2.0) -> serial.Serial:
     ser = serial.Serial(port, baudrate=baud, timeout=timeout)
-    time.sleep(0.1)
+    time.sleep(0.08)
     ser.reset_input_buffer()
     return ser
+
+
+def cmd_set_baud(ser: serial.Serial, target_baud: int) -> int:
+    ser.reset_input_buffer()
+    ser.write(struct.pack(">BBI", SYNC_REQ, CMD_SET_BAUD, target_baud))
+    resp = read_exact(ser, 6)
+    if resp[0] != SYNC_RESP or resp[1] != CMD_SET_BAUD:
+        raise RuntimeError(f"Unexpected SET_BAUD response header: {resp.hex()}")
+    return struct.unpack(">I", resp[2:6])[0]
+
+
+def open_negotiated_uart(port: str, target_baud: int, timeout: float = 2.0) -> serial.Serial:
+    """Connect at 3 Mbps baseline and negotiate up to target_baud with cascading CRC32 fallback."""
+    candidates = [target_baud]
+    for fb in (6_000_000, DEFAULT_BAUD):
+        if fb < target_baud and fb not in candidates:
+            candidates.append(fb)
+    if DEFAULT_BAUD not in candidates:
+        candidates.append(DEFAULT_BAUD)
+
+    for cand in candidates:
+        ser = open_uart(port, DEFAULT_BAUD, timeout=timeout)
+        try:
+            cmd_ping(ser)
+        except Exception:
+            time.sleep(2.2)
+            ser.reset_input_buffer()
+            cmd_ping(ser)
+
+        if cand == DEFAULT_BAUD:
+            return ser
+
+        try:
+            ack_baud = cmd_set_baud(ser, cand)
+            ser.flush()
+            time.sleep(0.01)
+            ser.baudrate = ack_baud
+            time.sleep(0.02)
+            ser.reset_input_buffer()
+            st = cmd_ping(ser)
+            if st.get("init_calib_complete", False):
+                probe = os.urandom(4096)
+                write_beats(ser, 0x0FFF_F000, probe)
+                if read_beats(ser, 0x0FFF_F000, 4096) == probe:
+                    return ser
+        except Exception as exc:
+            print(f"[Warn] Baud {cand} negotiation failed ({exc}); trying slower fallback...")
+        ser.close()
+        time.sleep(2.2)
+
+    return open_uart(port, DEFAULT_BAUD, timeout=timeout)
 
 
 def read_exact(ser: serial.Serial, n: int) -> bytes:
@@ -52,13 +105,13 @@ def cmd_ping(ser: serial.Serial) -> dict:
     }
 
 
-def write_beats(ser: serial.Serial, addr: int, data: bytes) -> None:
+def write_beats(ser: serial.Serial, addr: int, data: bytes, chunk_kb: int = 256) -> None:
     if (addr & 0xF) != 0:
         raise ValueError(f"Address 0x{addr:08x} must be 16-byte aligned")
     if len(data) == 0 or (len(data) & 0xF) != 0:
         raise ValueError(f"Payload length {len(data)} must be non-zero multiple of 16 bytes")
 
-    chunk_bytes = 4096 * 16  # 64 KB max per hardware command
+    chunk_bytes = min(max(16, chunk_kb * 1024), 65536 * 16)
     offset = 0
     while offset < len(data):
         chunk = data[offset : offset + chunk_bytes]
@@ -77,13 +130,13 @@ def write_beats(ser: serial.Serial, addr: int, data: bytes) -> None:
         offset += len(chunk)
 
 
-def read_beats(ser: serial.Serial, addr: int, total_bytes: int) -> bytes:
+def read_beats(ser: serial.Serial, addr: int, total_bytes: int, chunk_kb: int = 256) -> bytes:
     if (addr & 0xF) != 0:
         raise ValueError(f"Address 0x{addr:08x} must be 16-byte aligned")
     if total_bytes == 0 or (total_bytes & 0xF) != 0:
         raise ValueError(f"Read length {total_bytes} must be non-zero multiple of 16 bytes")
 
-    chunk_bytes = 4096 * 16
+    chunk_bytes = min(max(16, chunk_kb * 1024), 65536 * 16)
     out = bytearray()
     offset = 0
     while offset < total_bytes:
@@ -155,7 +208,7 @@ def run_memtest(ser: serial.Serial, size_kb: int = 256):
         )
 
 
-def run_upload(ser: serial.Serial, file_path: str, base_addr: int, verify: bool):
+def run_upload(ser: serial.Serial, file_path: str, base_addr: int, verify: bool, chunk_kb: int = 256):
     with open(file_path, "rb") as f:
         blob = f.read()
     pad = (-len(blob)) & 0xF
@@ -163,13 +216,13 @@ def run_upload(ser: serial.Serial, file_path: str, base_addr: int, verify: bool)
         blob += b"\x00" * pad
 
     total = len(blob)
-    chunk_bytes = 65536
+    chunk_bytes = min(max(16, chunk_kb * 1024), 65536 * 16)
     t0 = time.perf_counter()
     for off in range(0, total, chunk_bytes):
         chunk = blob[off : off + chunk_bytes]
         for attempt in range(3):
             try:
-                write_beats(ser, base_addr + off, chunk)
+                write_beats(ser, base_addr + off, chunk, chunk_kb=chunk_kb)
                 break
             except Exception as exc:
                 if attempt == 2:
@@ -187,16 +240,42 @@ def run_upload(ser: serial.Serial, file_path: str, base_addr: int, verify: bool)
         t1 = time.perf_counter()
         for off in range(0, total, chunk_bytes):
             n = min(chunk_bytes, total - off)
-            rb = read_beats(ser, base_addr + off, n)
+            rb = read_beats(ser, base_addr + off, n, chunk_kb=chunk_kb)
             if rb != blob[off : off + n]:
                 raise AssertionError(f"Readback verification failed at 0x{base_addr + off:08x}")
         print(f"Verified {total / (1024 * 1024):.2f} MB readback in {time.perf_counter() - t1:.1f}s")
 
 
+def run_bench_baud(port: str, kb: int = 512):
+    for target in (3_000_000, 6_000_000, 12_000_000):
+        ser = open_negotiated_uart(port, target)
+        actual = ser.baudrate
+        try:
+            if actual != target:
+                print(f"[SKIP] {target:,} baud -> fell back to {actual:,}")
+                continue
+            payload = os.urandom(kb * 1024)
+            t0 = time.perf_counter()
+            write_beats(ser, 0x00100000, payload, chunk_kb=256)
+            dt_w = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            rb = read_beats(ser, 0x00100000, len(payload), chunk_kb=256)
+            dt_r = time.perf_counter() - t1
+            assert rb == payload, f"Mismatch at {target}"
+            print(
+                f"[PASS] {actual/1e6:4.1f} Mbps ({kb} KB): "
+                f"W={(kb)/dt_w:6.1f} KB/s, R={(kb)/dt_r:6.1f} KB/s"
+            )
+        finally:
+            ser.close()
+            time.sleep(2.2)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", required=True, help="Serial port (e.g., COM4 or /dev/ttyUSB1)")
-    parser.add_argument("--baud", type=int, default=3_000_000)
+    parser.add_argument("--baud", type=int, default=12_000_000)
+    parser.add_argument("--chunk-kb", type=int, default=256)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("ping")
@@ -209,14 +288,22 @@ if __name__ == "__main__":
     p_up.add_argument("--addr", type=lambda s: int(s, 0), default=0)
     p_up.add_argument("--verify", action="store_true")
 
+    p_bench = sub.add_parser("bench-baud")
+    p_bench.add_argument("--kb", type=int, default=512)
+
     args = parser.parse_args()
-    ser = open_uart(args.port, args.baud)
-    try:
-        if args.cmd == "ping":
-            print(cmd_ping(ser))
-        elif args.cmd == "memtest":
-            run_memtest(ser, args.kb)
-        elif args.cmd == "upload":
-            run_upload(ser, args.file, args.addr, args.verify)
-    finally:
-        ser.close()
+    if args.cmd == "bench-baud":
+        run_bench_baud(args.port, args.kb)
+    else:
+        ser = open_negotiated_uart(args.port, args.baud)
+        try:
+            if args.cmd == "ping":
+                st = cmd_ping(ser)
+                st["baud"] = ser.baudrate
+                print(st)
+            elif args.cmd == "memtest":
+                run_memtest(ser, args.kb)
+            elif args.cmd == "upload":
+                run_upload(ser, args.file, args.addr, args.verify, chunk_kb=args.chunk_kb)
+        finally:
+            ser.close()

@@ -221,3 +221,35 @@ async def test_axi_uart_ddr3_loader_rw_and_crc(dut):
     assert step_resp[0:2] == b"\x5a\x04"
     out_tok, hw_cyc = struct.unpack(">HI", step_resp[2:8])
     assert out_tok == 4321 and hw_cyc == 812500
+
+    # 6. Dynamic baud negotiation CMD_SET_BAUD (0x05) + guard + auto-revert
+    dut._log.info("Step 6: BAUD")
+    assert int(dut.baud_hz_out.value) == 3_000_000
+    await send_bytes(dut, struct.pack(">BBI", 0xA5, 0x05, 6_000_000))
+    b_resp = await recv_bytes(dut, 6)
+    assert b_resp[0:2] == b"\x5a\x05"
+    assert struct.unpack(">I", b_resp[2:6])[0] == 6_000_000
+    dut.tx_ready.value = 1
+    for _ in range(90):
+        await RisingEdge(dut.clk)
+    dut.tx_ready.value = 0
+    assert int(dut.baud_hz_out.value) == 6_000_000
+
+    # Clamped upper bound -> 12,000,000
+    await send_bytes(dut, struct.pack(">BBI", 0xA5, 0x05, 25_000_000))
+    b_resp2 = await recv_bytes(dut, 6)
+    assert struct.unpack(">I", b_resp2[2:6])[0] == 12_000_000
+    dut.tx_ready.value = 1
+    for _ in range(90):
+        await RisingEdge(dut.clk)
+    dut.tx_ready.value = 0
+    assert int(dut.baud_hz_out.value) == 12_000_000
+
+    # Wait past short simulation BAUD_REVERT_CLKS if overridden in Makefile
+    revert_clks = int(dut.BAUD_REVERT_CLKS.value)
+    if revert_clks <= 10_000:
+        for _ in range(revert_clks + 10):
+            await RisingEdge(dut.clk)
+        assert int(dut.baud_hz_out.value) == 3_000_000, (
+            f"Expected auto-revert to 3000000, got {int(dut.baud_hz_out.value)}"
+        )

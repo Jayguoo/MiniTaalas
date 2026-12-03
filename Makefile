@@ -80,7 +80,13 @@ lint-ddr3:
 
 sim-ddr3-loader:
 	$(MAKE) TOPLEVEL=axi_uart_ddr3_loader MODULE=test_ddr3_loader \
-		VERILOG_SOURCES="$(PWD)/rtl/axi_uart_ddr3_loader.sv"
+		VERILOG_SOURCES="$(PWD)/rtl/axi_uart_ddr3_loader.sv" \
+		EXTRA_ARGS="-Wall -GBAUD_REVERT_CLKS=4000"
+
+sim-uart-frac:
+	$(MAKE) TOPLEVEL=uart_rx_tx MODULE=test_uart_frac \
+		VERILOG_SOURCES="$(PWD)/rtl/uart_rx_tx.sv" \
+		EXTRA_ARGS="-Wall -GFRAC_BAUD=1 -GCLK_FREQ=81250000 -GBAUD_RATE=3000000"
 
 mig-ip:
 	vivado -mode batch -source scripts/build_mig_ip.tcl

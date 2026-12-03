@@ -179,12 +179,16 @@ module ddr3_bringup_top #(
     logic [7:0] tx_data;
     logic       loader_busy;
 
+    logic [27:0] baud_hz_cfg;
+
     uart_rx_tx #(
         .CLK_FREQ  (CLK_FREQ),
-        .BAUD_RATE (BAUD_RATE)
+        .BAUD_RATE (BAUD_RATE),
+        .FRAC_BAUD (1'b1)
     ) u_uart (
         .clk      (ui_clk),
         .rst_n    (rst_n),
+        .baud_hz  (baud_hz_cfg),
         .rx       (uart_txd_in),
         .tx       (uart_rxd_out),
         .rx_valid (rx_valid),
@@ -201,16 +205,18 @@ module ddr3_bringup_top #(
     /* verilator lint_on UNUSEDSIGNAL */
 
     axi_uart_ddr3_loader #(
-        .CLK_FREQ   (CLK_FREQ),
-        .ADDR_WIDTH (28),
-        .DATA_WIDTH (128),
-        .ID_WIDTH   (4)
+        .CLK_FREQ     (CLK_FREQ),
+        .DEFAULT_BAUD (BAUD_RATE),
+        .ADDR_WIDTH   (28),
+        .DATA_WIDTH   (128),
+        .ID_WIDTH     (4)
     ) u_loader (
         .clk                 (ui_clk),
         .rst_n               (rst_n),
         .init_calib_complete (init_calib_complete),
         .mmcm_locked         (mmcm_locked),
         .busy                (loader_busy),
+        .baud_hz_out         (baud_hz_cfg),
         .rx_valid            (rx_valid),
         .rx_data             (rx_data),
         .tx_valid            (tx_valid),
