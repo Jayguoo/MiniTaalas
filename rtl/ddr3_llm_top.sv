@@ -291,6 +291,10 @@ module ddr3_llm_top (
     // Streaming AXI4 SmolLM2-135M Transformer Core
     // ------------------------------------------------------------------------
     logic         seq_busy;
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic         infer_resp_error; // loader status plumbing is a follow-up
+    /* verilator lint_on UNUSEDSIGNAL */
+    logic         seq_error_sticky;
     logic [3:0]   seq_awid, seq_arid;
     logic [27:0]  seq_awaddr, seq_araddr;
     logic [7:0]   seq_awlen, seq_arlen;
@@ -313,6 +317,8 @@ module ddr3_llm_top (
         .infer_resp_valid  (infer_resp_valid),
         .infer_resp_token  (infer_resp_token),
         .infer_resp_cycles (infer_resp_cycles),
+        .infer_resp_error  (infer_resp_error),
+        .error_sticky      (seq_error_sticky),
         .busy              (seq_busy),
         .m_axi_arid        (seq_arid),
         .m_axi_araddr      (seq_araddr),
@@ -386,6 +392,7 @@ module ddr3_llm_top (
     assign led[0] = init_calib_complete;
     assign led[1] = mmcm_locked;
     assign led[2] = loader_busy || seq_busy;
-    assign led[3] = heartbeat_cnt[25];
+    // Solid on = sticky inference AXI error; otherwise heartbeat blink
+    assign led[3] = seq_error_sticky | heartbeat_cnt[25];
 
 endmodule

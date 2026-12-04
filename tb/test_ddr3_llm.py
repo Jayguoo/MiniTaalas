@@ -224,6 +224,13 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         dbg["logits"] = logits
         return int(np.argmax(logits)), dbg
 
+    dut.inj_rd_en.value = 0
+    dut.inj_wr_en.value = 0
+    dut.inj_rd_burst.value = 0
+    dut.inj_rd_where.value = 0
+    dut.inj_rd_resp.value = 0
+    dut.inj_wr_burst.value = 0
+    dut.inj_wr_resp.value = 0
     dut.rst_n.value = 0
     dut.infer_req_valid.value = 0
     dut.infer_req_token.value = 0
@@ -234,7 +241,7 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
     await RisingEdge(dut.clk)
 
     tok_in = 7
-    for pos in range(2):
+    for pos in range(6):
         exp_tok, dbg = py_step(tok_in, pos)
         eff_map = {(l, dst): (m, r) for (l, dst, m, r) in dbg["eff"]}
         dut._log.info(f"Running RTL step pos={pos} tok_in={tok_in} (expected={exp_tok})...")
@@ -302,3 +309,70 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         dut._log.info(f"pos={pos}: bit-exact match out={got_tok} (exp={exp_tok}) in {got_cyc} cycles")
         assert got_tok == exp_tok, f"Token mismatch at pos={pos}: RTL={got_tok} vs Python={exp_tok}"
         tok_in = got_tok
+
+    assert int(dut.infer_resp_error.value) == 0 and int(dut.error_sticky.value) == 0, "clean run flagged error"
+    clean_rd = int(dut.dbg_rd_bursts.value)
+    clean_wr = int(dut.dbg_wr_bursts.value)
+    dut._log.info(f"clean step: {clean_rd} read bursts, {clean_wr} write bursts")
+    assert clean_wr == 2 * 3 * NL
+
+    async def run_step(tok, pos, limit=600_000):
+        await FallingEdge(dut.clk)
+        dut.infer_req_token.value = tok
+        dut.infer_req_pos.value = pos
+        dut.infer_req_valid.value = 1
+        await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+        dut.infer_req_valid.value = 0
+        n = 0
+        while True:
+            await RisingEdge(dut.clk)
+            if int(dut.infer_resp_valid.value):
+                return int(dut.infer_resp_token.value), int(dut.infer_resp_error.value)
+            n += 1
+            assert n < limit, f"DEADLOCK after injected error: state={int(dut.dbg_state.value)}"
+
+    async def reset():
+        dut.inj_rd_en.value = 0
+        dut.inj_wr_en.value = 0
+        dut.rst_n.value = 0
+        for _ in range(5):
+            await RisingEdge(dut.clk)
+        dut.rst_n.value = 1
+        await RisingEdge(dut.clk)
+
+    cases = []
+    for resp in (2, 3):
+        for burst in (0, clean_rd // 2, clean_rd - 1):
+            for where in (0, 1, 2):
+                if burst == clean_rd // 2 and where != 1:
+                    continue
+                cases.append(("rd", resp, burst, where))
+        for burst in (0, 1, clean_wr - 1):  # first K, first V, last V
+            cases.append(("wr", resp, burst, 0))
+
+    for kind, resp, burst, where in cases:
+        await reset()
+        if kind == "rd":
+            dut.inj_rd_en.value = 1
+            dut.inj_rd_burst.value = burst
+            dut.inj_rd_where.value = where
+            dut.inj_rd_resp.value = resp
+        else:
+            dut.inj_wr_en.value = 1
+            dut.inj_wr_burst.value = burst
+            dut.inj_wr_resp.value = resp
+        tok, err = await run_step(7, 0)
+        tag = f"{kind} resp={resp} burst={burst} where={where}"
+        assert err == 1 and tok == 0xFFFF, f"{tag}: err={err} tok=0x{tok:04x}"
+        assert int(dut.error_sticky.value) == 1, f"{tag}: sticky not set"
+        if kind == "wr":
+            assert int(dut.dbg_wr_bursts.value) == burst + 1, \
+                f"{tag}: KV writes continued ({int(dut.dbg_wr_bursts.value)})"
+        dut.inj_rd_en.value = 0
+        dut.inj_wr_en.value = 0
+        # recovery: next clean step finishes, no error flag, sticky stays set
+        tok2, err2 = await run_step(7, 0)
+        assert err2 == 0 and tok2 != 0xFFFF, f"{tag}: no recovery err={err2} tok=0x{tok2:04x}"
+        assert int(dut.error_sticky.value) == 1, f"{tag}: sticky cleared"
+        dut._log.info(f"{tag}: OK")

@@ -17,6 +17,14 @@ SYNC_RESP = 0x5A
 CMD_PING = 0x01
 CMD_WRITE = 0x02
 CMD_READ = 0x03
+CMD_WRITE_V2 = 0x12
+CMD_READ_V2 = 0x13
+CMD_WRITE_V3 = 0x22
+CMD_READ_V3 = 0x23
+MAX_BEATS = 65536
+DDR3_BYTES = 0x10000000
+ADDR_WIDTH = 28
+assert 1 << ADDR_WIDTH == DDR3_BYTES
 CMD_STEP = 0x04
 CMD_SET_BAUD = 0x05
 DEFAULT_BAUD = 3_000_000
@@ -30,71 +38,63 @@ def open_uart(port: str, baud: int, timeout: float = 2.0) -> serial.Serial:
 
 
 def cmd_set_baud(ser: serial.Serial, target_baud: int) -> int:
-    ser.reset_input_buffer()
-    ser.write(struct.pack(">BBI", SYNC_REQ, CMD_SET_BAUD, target_baud))
+    write_exact(ser, struct.pack(">BBI", SYNC_REQ, CMD_SET_BAUD, target_baud))
     resp = read_exact(ser, 6)
     if resp[0] != SYNC_RESP or resp[1] != CMD_SET_BAUD:
+        ser.close()
         raise RuntimeError(f"Unexpected SET_BAUD response header: {resp.hex()}")
     return struct.unpack(">I", resp[2:6])[0]
 
 
 def open_negotiated_uart(port: str, target_baud: int, timeout: float = 2.0) -> serial.Serial:
-    """Connect at 3 Mbps baseline and negotiate up to target_baud with cascading CRC32 fallback."""
-    candidates = [target_baud]
-    for fb in (6_000_000, DEFAULT_BAUD):
-        if fb < target_baud and fb not in candidates:
-            candidates.append(fb)
-    if DEFAULT_BAUD not in candidates:
-        candidates.append(DEFAULT_BAUD)
-
-    for cand in candidates:
-        ser = open_uart(port, DEFAULT_BAUD, timeout=timeout)
-        try:
-            cmd_ping(ser)
-        except Exception:
-            time.sleep(2.2)
-            ser.reset_input_buffer()
-            cmd_ping(ser)
-
-        if cand == DEFAULT_BAUD:
+    """Connect once; failed negotiation requires an explicit loader reset."""
+    ser = open_uart(port, DEFAULT_BAUD, timeout=timeout)
+    try:
+        cmd_ping(ser)
+        if target_baud == DEFAULT_BAUD:
             return ser
-
-        try:
-            ack_baud = cmd_set_baud(ser, cand)
-            ser.flush()
-            time.sleep(0.01)
-            ser.baudrate = ack_baud
-            time.sleep(0.02)
-            ser.reset_input_buffer()
-            st = cmd_ping(ser)
-            if st.get("init_calib_complete", False):
-                probe = os.urandom(4096)
-                write_beats(ser, 0x0FFF_F000, probe)
-                if read_beats(ser, 0x0FFF_F000, 4096) == probe:
-                    return ser
-        except Exception as exc:
-            print(f"[Warn] Baud {cand} negotiation failed ({exc}); trying slower fallback...")
+        ack_baud = cmd_set_baud(ser, target_baud)
+        ser.flush()
+        time.sleep(0.01)
+        ser.baudrate = ack_baud
+        time.sleep(0.02)
+        st = cmd_ping(ser)
+        if not st.get("init_calib_complete", False):
+            raise RuntimeError("DDR3 not calibrated after baud negotiation")
+        return ser
+    except Exception:
         ser.close()
-        time.sleep(2.2)
+        raise
 
-    return open_uart(port, DEFAULT_BAUD, timeout=timeout)
+
+def write_exact(ser: serial.Serial, data: bytes) -> None:
+    try:
+        if ser.write(data) != len(data):
+            raise TimeoutError("Incomplete UART write; reset loader before reconnecting")
+    except Exception:
+        ser.close()
+        raise
 
 
 def read_exact(ser: serial.Serial, n: int) -> bytes:
     buf = bytearray()
-    while len(buf) < n:
-        chunk = ser.read(n - len(buf))
-        if not chunk:
-            raise TimeoutError(f"UART timeout: expected {n} bytes, got {len(buf)}")
-        buf.extend(chunk)
+    try:
+        while len(buf) < n:
+            chunk = ser.read(n - len(buf))
+            if not chunk:
+                raise TimeoutError(f"UART timeout: expected {n} bytes, got {len(buf)}; reset loader before reconnecting")
+            buf.extend(chunk)
+    except Exception:
+        ser.close()
+        raise
     return bytes(buf)
 
 
 def cmd_ping(ser: serial.Serial) -> dict:
-    ser.reset_input_buffer()
-    ser.write(struct.pack(">BB", SYNC_REQ, CMD_PING))
+    write_exact(ser, struct.pack(">BB", SYNC_REQ, CMD_PING))
     resp = read_exact(ser, 6)
     if resp[0] != SYNC_RESP or resp[1] != CMD_PING:
+        ser.close()
         raise RuntimeError(f"Unexpected PING response header: {resp.hex()}")
     status = resp[2]
     return {
@@ -105,55 +105,82 @@ def cmd_ping(ser: serial.Serial) -> dict:
     }
 
 
-def write_beats(ser: serial.Serial, addr: int, data: bytes, chunk_kb: int = 256) -> None:
-    if (addr & 0xF) != 0:
-        raise ValueError(f"Address 0x{addr:08x} must be 16-byte aligned")
-    if len(data) == 0 or (len(data) & 0xF) != 0:
-        raise ValueError(f"Payload length {len(data)} must be non-zero multiple of 16 bytes")
+def v3_request(cmd: int, addr: int, n_beats: int) -> bytes:
+    """A5 cmd addr32 count16(beats-1) crc32(BE, over the preceding 8 bytes)."""
+    if not 1 <= n_beats <= MAX_BEATS:
+        raise ValueError(f"Beat count {n_beats} outside 1..{MAX_BEATS}")
+    hdr = struct.pack(">BBIH", SYNC_REQ, cmd, addr, n_beats - 1)
+    return hdr + struct.pack(">I", zlib.crc32(hdr) & 0xFFFFFFFF)
 
-    chunk_bytes = min(max(16, chunk_kb * 1024), 65536 * 16)
+
+def validate_range(addr: int, size: int) -> None:
+    if addr < 0 or addr & 0xF:
+        raise ValueError(f"Address {addr:#x} must be non-negative and 16-byte aligned")
+    if size <= 0 or size & 0xF:
+        raise ValueError(f"Length {size} must be a positive multiple of 16 bytes")
+    if addr + size > DDR3_BYTES:
+        raise ValueError("Request exceeds 256 MiB DDR3 address space")
+
+
+def write_beats(ser: serial.Serial, addr: int, data: bytes, chunk_kb: int = 256) -> None:
+    validate_range(addr, len(data))
+
+    chunk_bytes = min(max(16, chunk_kb * 1024), MAX_BEATS * 16)
     offset = 0
     while offset < len(data):
         chunk = data[offset : offset + chunk_bytes]
         n_beats = len(chunk) // 16
-        hdr = struct.pack(">BBIH", SYNC_REQ, CMD_WRITE, addr + offset, n_beats - 1)
-        ser.write(hdr + chunk)
-        resp = read_exact(ser, 6)
-        if resp[0] != SYNC_RESP or resp[1] != CMD_WRITE:
+        hdr = v3_request(CMD_WRITE_V3, addr + offset, n_beats)
+        write_exact(ser, hdr + chunk)
+        resp = read_exact(ser, 7)
+        if resp[:2] == bytes((SYNC_RESP, CMD_WRITE_V3 | 0x80)):
+            ser.close()
+            raise RuntimeError(f"Loader rejected WRITE header CRC at 0x{addr + offset:08x} (status={resp[2]})")
+        if resp[:2] != bytes((SYNC_RESP, CMD_WRITE_V3)):
+            ser.close()
             raise RuntimeError(f"Unexpected WRITE response at 0x{addr + offset:08x}: {resp.hex()}")
-        got_crc = struct.unpack(">I", resp[2:6])[0]
-        exp_crc = zlib.crc32(chunk) & 0xFFFFFFFF
+        got_crc = struct.unpack(">I", resp[3:7])[0]
+        exp_crc = zlib.crc32(resp[:2] + hdr[2:8] + chunk + resp[2:3]) & 0xFFFFFFFF
         if got_crc != exp_crc:
+            ser.close()
             raise RuntimeError(
                 f"Write CRC mismatch at 0x{addr + offset:08x}: hw=0x{got_crc:08x} host=0x{exp_crc:08x}"
             )
+        if resp[2] != 0:
+            raise RuntimeError(f"AXI WRITE error at 0x{addr + offset:08x}: BRESP={resp[2]}")
         offset += len(chunk)
 
 
 def read_beats(ser: serial.Serial, addr: int, total_bytes: int, chunk_kb: int = 256) -> bytes:
-    if (addr & 0xF) != 0:
-        raise ValueError(f"Address 0x{addr:08x} must be 16-byte aligned")
-    if total_bytes == 0 or (total_bytes & 0xF) != 0:
-        raise ValueError(f"Read length {total_bytes} must be non-zero multiple of 16 bytes")
+    validate_range(addr, total_bytes)
 
-    chunk_bytes = min(max(16, chunk_kb * 1024), 65536 * 16)
+    chunk_bytes = min(max(16, chunk_kb * 1024), MAX_BEATS * 16)
     out = bytearray()
     offset = 0
     while offset < total_bytes:
         n_bytes = min(chunk_bytes, total_bytes - offset)
         n_beats = n_bytes // 16
-        ser.write(struct.pack(">BBIH", SYNC_REQ, CMD_READ, addr + offset, n_beats - 1))
+        request = v3_request(CMD_READ_V3, addr + offset, n_beats)
+        write_exact(ser, request)
         hdr = read_exact(ser, 2)
-        if hdr[0] != SYNC_RESP or hdr[1] != CMD_READ:
+        if hdr[1] == (CMD_READ_V3 | 0x80):
+            read_exact(ser, 5)
+            ser.close()
+            raise RuntimeError(f"Loader rejected READ header CRC at 0x{addr + offset:08x}")
+        if hdr[0] != SYNC_RESP or hdr[1] != CMD_READ_V3:
+            ser.close()
             raise RuntimeError(f"Unexpected READ header at 0x{addr + offset:08x}: {hdr.hex()}")
         payload = read_exact(ser, n_bytes)
-        crc_bytes = read_exact(ser, 4)
-        got_crc = struct.unpack(">I", crc_bytes)[0]
-        exp_crc = zlib.crc32(payload) & 0xFFFFFFFF
+        trailer = read_exact(ser, 5)
+        got_crc = struct.unpack(">I", trailer[1:])[0]
+        exp_crc = zlib.crc32(hdr + request[2:8] + payload + trailer[:1]) & 0xFFFFFFFF
         if got_crc != exp_crc:
+            ser.close()
             raise RuntimeError(
                 f"Read CRC mismatch at 0x{addr + offset:08x}: hw=0x{got_crc:08x} host=0x{exp_crc:08x}"
             )
+        if trailer[0] != 0:
+            raise RuntimeError(f"AXI READ error at 0x{addr + offset:08x}: RRESP={trailer[0]}")
         out.extend(payload)
         offset += n_bytes
     return bytes(out)
@@ -216,19 +243,12 @@ def run_upload(ser: serial.Serial, file_path: str, base_addr: int, verify: bool,
         blob += b"\x00" * pad
 
     total = len(blob)
-    chunk_bytes = min(max(16, chunk_kb * 1024), 65536 * 16)
+    validate_range(base_addr, total)
+    chunk_bytes = min(max(16, chunk_kb * 1024), MAX_BEATS * 16)
     t0 = time.perf_counter()
     for off in range(0, total, chunk_bytes):
         chunk = blob[off : off + chunk_bytes]
-        for attempt in range(3):
-            try:
-                write_beats(ser, base_addr + off, chunk, chunk_kb=chunk_kb)
-                break
-            except Exception as exc:
-                if attempt == 2:
-                    raise
-                print(f"[Warn] Retry at 0x{base_addr + off:08x}: {exc}")
-                ser.reset_input_buffer()
+        write_beats(ser, base_addr + off, chunk, chunk_kb=chunk_kb)
         done_mb = min(off + len(chunk), total) / (1024 * 1024)
         tot_mb = total / (1024 * 1024)
         elapsed = time.perf_counter() - t0
@@ -244,6 +264,65 @@ def run_upload(ser: serial.Serial, file_path: str, base_addr: int, verify: bool,
             if rb != blob[off : off + n]:
                 raise AssertionError(f"Readback verification failed at 0x{base_addr + off:08x}")
         print(f"Verified {total / (1024 * 1024):.2f} MB readback in {time.perf_counter() - t1:.1f}s")
+
+
+def cmd_step(ser: serial.Serial, tok_id: int, pos: int) -> tuple[int, int]:
+    write_exact(ser, struct.pack(">BBHH", SYNC_REQ, CMD_STEP, tok_id, pos))
+    resp = read_exact(ser, 8)
+    if resp[0] != SYNC_RESP or resp[1] != CMD_STEP:
+        ser.close()
+        raise RuntimeError(f"Unexpected STEP response header: {resp.hex()}")
+    out_tok, hw_cycles = struct.unpack(">HI", resp[2:8])
+    return out_tok, hw_cycles
+
+
+def run_generate(ser: serial.Serial, prompt: str, max_new_tokens: int, tokenizer_path: str):
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(tokenizer_path)
+    ids = tok.encode(prompt).ids
+    if not ids:
+        raise ValueError("Prompt must contain at least one token")
+    if max_new_tokens <= 0:
+        raise ValueError("Token count must be positive")
+    if len(ids) + max_new_tokens - 1 > 2048:
+        raise ValueError("Prompt and generation exceed the 2048-token hardware context")
+    print(f"Prompt ({len(ids)} tokens): {prompt!r}")
+
+    t_prefill_start = time.perf_counter()
+    nxt = 0
+    prefill_cycles = 0
+    for pos, tid in enumerate(ids):
+        nxt, cyc = cmd_step(ser, tid, pos)
+        prefill_cycles += cyc
+    prefill_ms = (time.perf_counter() - t_prefill_start) * 1000.0
+
+    gen_ids = [nxt]
+    print(tok.decode([nxt]), end="", flush=True)
+    decode_cycles = 0
+    t_gen_start = time.perf_counter()
+    eos_id = tok.token_to_id("<|im_end|>")
+    eos2_id = tok.token_to_id("<|endoftext|>")
+    for step_i in range(max_new_tokens - 1):
+        if nxt in (eos_id, eos2_id):
+            break
+        pos = len(ids) + step_i
+        nxt, cyc = cmd_step(ser, nxt, pos)
+        decode_cycles += cyc
+        gen_ids.append(nxt)
+        print(tok.decode([nxt]), end="", flush=True)
+    t_gen_elapsed = time.perf_counter() - t_gen_start
+    print("\n")
+
+    n_gen = len(gen_ids)
+    n_dec = max(1, n_gen - 1)
+    hw_hz = 81_250_000.0
+    hw_tok_s = n_dec / max(decode_cycles / hw_hz, 1e-9) if decode_cycles > 0 else 0.0
+    wall_tok_s = n_dec / max(t_gen_elapsed, 1e-9) if n_gen > 1 else 0.0
+    print(f"--- Hardware Telemetry (ui_clk = 81.25 MHz, COM4 @ {ser.baudrate:,} baud) ---")
+    print(f"Prefill ({len(ids)} tokens): {prefill_ms:.1f} ms ({prefill_cycles:,} cycles)")
+    print(f"Decode  ({n_dec} steps): {decode_cycles:,} cycles | HW={hw_tok_s:.2f} tok/s | E2E Wall={wall_tok_s:.2f} tok/s")
+    print(f"Full Output: {tok.decode(ids + gen_ids)!r}")
 
 
 def run_bench_baud(port: str, kb: int = 512):
@@ -291,6 +370,11 @@ if __name__ == "__main__":
     p_bench = sub.add_parser("bench-baud")
     p_bench.add_argument("--kb", type=int, default=512)
 
+    p_gen = sub.add_parser("generate")
+    p_gen.add_argument("--prompt", default="The capital of France is")
+    p_gen.add_argument("--tokens", type=int, default=32)
+    p_gen.add_argument("--tokenizer", default="rtl_weights/tokenizer.json")
+
     args = parser.parse_args()
     if args.cmd == "bench-baud":
         run_bench_baud(args.port, args.kb)
@@ -305,5 +389,7 @@ if __name__ == "__main__":
                 run_memtest(ser, args.kb)
             elif args.cmd == "upload":
                 run_upload(ser, args.file, args.addr, args.verify, chunk_kb=args.chunk_kb)
+            elif args.cmd == "generate":
+                run_generate(ser, args.prompt, args.tokens, args.tokenizer)
         finally:
             ser.close()

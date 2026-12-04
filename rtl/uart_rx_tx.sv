@@ -39,7 +39,8 @@ module uart_rx_tx #(
     // ------------------------------------------------------------------------
     // UART RX (2-FF synchronizer + mid-bit sampling + stop-bit validation)
     // ------------------------------------------------------------------------
-    logic rx_sync_0, rx_sync_1;
+    (* ASYNC_REG = "TRUE" *) logic rx_sync_0;
+    (* ASYNC_REG = "TRUE" *) logic rx_sync_1;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rx_sync_0 <= 1'b1;

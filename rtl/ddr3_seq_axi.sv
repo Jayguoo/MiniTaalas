@@ -32,6 +32,8 @@ module ddr3_seq_axi #(
     output logic        infer_resp_valid,
     output logic [15:0] infer_resp_token,
     output logic [31:0] infer_resp_cycles,
+    output logic        infer_resp_error,  // step hit AXI SLVERR/DECERR; token is 16'hFFFF (invalid)
+    output logic        error_sticky,      // set on any AXI error, cleared only by reset
     output logic        busy,
 
     // AXI4 Master Read Channels (shared ddr3_axi_dma)
@@ -145,7 +147,9 @@ module ddr3_seq_axi #(
     logic [27:0]  dma_addr_seq, dma_addr;
     logic [23:0]  dma_beats_seq, dma_beats;
     /* verilator lint_off UNUSEDSIGNAL */
-    logic         dma_busy, dma_done;
+    logic         dma_busy, dma_done, dma_error;
+    logic         gqa_error;
+    logic         step_err;
     /* verilator lint_on UNUSEDSIGNAL */
     logic         dma_beat_valid, dma_beat_ready, dma_beat_last;
     logic [127:0] dma_beat_data;
@@ -168,6 +172,7 @@ module ddr3_seq_axi #(
         .total_beats   (dma_beats),
         .busy          (dma_busy),
         .done          (dma_done),
+        .error         (dma_error),
         .m_beat_valid  (dma_beat_valid),
         .m_beat_ready  (dma_beat_ready),
         .m_beat_data   (dma_beat_data),
@@ -337,6 +342,7 @@ module ddr3_seq_axi #(
         .cur_pos       (req_pos_reg),
         .busy          (gqa_busy),
         .done          (gqa_done),
+        .error         (gqa_error),
         .q_re          (gqa_q_re),
         .q_raddr       (gqa_q_raddr),
         .q_rdata       (gqa_q_rdata),
@@ -435,6 +441,14 @@ module ddr3_seq_axi #(
 
     logic        ps1_valid, ps1_last;
     logic [15:0] ps1_row;
+    logic        psr_valid, psr_last;
+    logic [15:0] psr_row;
+    logic signed [63:0] psr_res_ext;
+    logic signed [31:0] psr_old_res;
+    logic        ps2_valid, ps2_last;
+    logic [15:0] ps2_row;
+    logic signed [31:0] ps2_i32_val, ps2_old_res;
+    logic signed [15:0] ps2_i16_clamped;
     logic [5:0]  ps1_rem_rsh;
     /* verilator lint_off UNUSEDSIGNAL */
     logic signed [63:0] ps1_prod;
@@ -549,41 +563,41 @@ module ddr3_seq_axi #(
         end
     endfunction
 
-    /* verilator lint_off UNUSEDSIGNAL */
+    // Timing: round/shift (ps1 -> psr) and clamp (psr -> ps2) are separate stages.
     logic signed [63:0] ps1_res_ext;
-    /* verilator lint_on UNUSEDSIGNAL */
-    logic signed [31:0] ps1_i32_val;
-    logic signed [15:0] ps1_i16_clamped;
+    always_comb ps1_res_ext = sym_round_rshift_64(ps1_prod, ps1_rem_rsh);
+
+    logic signed [31:0] psr_i32_val;
+    logic signed [15:0] psr_i16_clamped;
     always_comb begin
-        ps1_res_ext = sym_round_rshift_64(ps1_prod, ps1_rem_rsh);
-        if (ps1_res_ext > 64'sd2147483647) begin
-            ps1_i32_val = 32'sd2147483647;
-        end else if (ps1_res_ext < -64'sd2147483647) begin
-            ps1_i32_val = -32'sd2147483647;
+        if (psr_res_ext > 64'sd2147483647) begin
+            psr_i32_val = 32'sd2147483647;
+        end else if (psr_res_ext < -64'sd2147483647) begin
+            psr_i32_val = -32'sd2147483647;
         end else begin
-            ps1_i32_val = ps1_res_ext[31:0];
+            psr_i32_val = psr_res_ext[31:0];
         end
 
-        if (ps1_res_ext > 64'sd32767) begin
-            ps1_i16_clamped = 16'sd32767;
-        end else if (ps1_res_ext < -64'sd32767) begin
-            ps1_i16_clamped = -16'sd32767;
+        if (psr_res_ext > 64'sd32767) begin
+            psr_i16_clamped = 16'sd32767;
+        end else if (psr_res_ext < -64'sd32767) begin
+            psr_i16_clamped = -16'sd32767;
         end else begin
-            ps1_i16_clamped = ps1_res_ext[15:0];
+            psr_i16_clamped = psr_res_ext[15:0];
         end
     end
 
-    assign q_we    = (rope_q_en && rope_we) || (ps1_valid && cur_dest == DEST_Q);
-    assign q_waddr = (rope_q_en && rope_we) ? rope_waddr : ps1_row[9:0];
-    assign q_wdata = (rope_q_en && rope_we) ? rope_wdata : ps1_i16_clamped;
+    assign q_we    = (rope_q_en && rope_we) || (ps2_valid && cur_dest == DEST_Q);
+    assign q_waddr = (rope_q_en && rope_we) ? rope_waddr : ps2_row[9:0];
+    assign q_wdata = (rope_q_en && rope_we) ? rope_wdata : ps2_i16_clamped;
 
-    assign k_we    = (rope_k_en && rope_we) || (ps1_valid && cur_dest == DEST_K);
-    assign k_waddr = (rope_k_en && rope_we) ? rope_waddr[7:0] : ps1_row[7:0];
-    assign k_wdata = (rope_k_en && rope_we) ? rope_wdata : ps1_i16_clamped;
+    assign k_we    = (rope_k_en && rope_we) || (ps2_valid && cur_dest == DEST_K);
+    assign k_waddr = (rope_k_en && rope_we) ? rope_waddr[7:0] : ps2_row[7:0];
+    assign k_wdata = (rope_k_en && rope_we) ? rope_wdata : ps2_i16_clamped;
 
-    assign v_we    = ps1_valid && (cur_dest == DEST_V);
-    assign v_waddr = ps1_row[7:0];
-    assign v_wdata = ps1_i16_clamped;
+    assign v_we    = ps2_valid && (cur_dest == DEST_V);
+    assign v_waddr = ps2_row[7:0];
+    assign v_wdata = ps2_i16_clamped;
 
     assign ctx_we    = gqa_out_we;
     assign ctx_waddr = gqa_out_waddr;
@@ -593,12 +607,12 @@ module ddr3_seq_axi #(
     assign res_raddr  = feed_idx;
     assign rms_s_data = (norm_kind == GAM_BYPASS_CTX) ? {{12{ctx_ram_q[15]}}, ctx_ram_q, 4'd0} : res_ram_q;
 
-    assign sw_s_valid = ps1_valid && ((cur_dest == DEST_GATE) || (cur_dest == DEST_UP));
-    assign sw_s_row   = ps1_row;
-    assign sw_s_data  = ps1_i16_clamped;
-    assign sw_s_last  = ps1_last;
+    assign sw_s_valid = ps2_valid && ((cur_dest == DEST_GATE) || (cur_dest == DEST_UP));
+    assign sw_s_row   = ps2_row;
+    assign sw_s_data  = ps2_i16_clamped;
+    assign sw_s_last  = ps2_last;
 
-    assign res_we = emb_p1_v || (ps1_valid && ((cur_dest == DEST_O_RES) || (cur_dest == DEST_DOWN_RES)));
+    assign res_we = emb_p1_v || (ps2_valid && ((cur_dest == DEST_O_RES) || (cur_dest == DEST_DOWN_RES)));
     always_comb begin
         logic signed [55:0] emb_ext;
         logic [5:0]         emb_rsh;
@@ -612,15 +626,15 @@ module ddr3_seq_axi #(
             res_waddr = emb_p1_dim;
             res_wdata = emb_sh[31:0];
         end else begin
-            res_waddr = ps1_row[9:0];
-            res_wdata = ps1_old_res + ps1_i32_val;
+            res_waddr = ps2_row[9:0];
+            res_wdata = ps2_old_res + ps2_i32_val;
         end
     end
 
-    assign arg_s_valid = ps1_valid && (cur_dest == DEST_LM);
-    assign arg_s_first = (ps1_row == 16'd0);
-    assign arg_s_last  = ps1_last;
-    assign arg_s_logit = ps1_i32_val;
+    assign arg_s_valid = ps2_valid && (cur_dest == DEST_LM);
+    assign arg_s_first = (ps2_row == 16'd0);
+    assign arg_s_last  = ps2_last;
+    assign arg_s_logit = ps2_i32_val;
 
     // Matrix descriptor decoder (active cur_dest)
     always_comb begin
@@ -671,6 +685,9 @@ module ddr3_seq_axi #(
             norm_kind         <= GAM_ATTN;
             cur_dest          <= DEST_Q;
             infer_resp_valid  <= 1'b0;
+            infer_resp_error  <= 1'b0;
+            error_sticky      <= 1'b0;
+            step_err          <= 1'b0;
             infer_resp_token  <= '0;
             infer_resp_cycles <= '0;
             req_token_reg     <= '0;
@@ -702,6 +719,10 @@ module ddr3_seq_axi #(
             ps0_acc_p <= '0; ps0_rem_rsh <= '0; ps0_mant <= '0;
             ps1_valid <= 1'b0; ps1_last <= 1'b0; ps1_row <= '0;
             ps1_rem_rsh <= '0; ps1_prod <= '0;
+            psr_valid <= 1'b0; psr_last <= 1'b0; psr_row <= '0;
+            psr_res_ext <= '0; psr_old_res <= '0;
+            ps2_valid <= 1'b0; ps2_last <= 1'b0; ps2_row <= '0;
+            ps2_i32_val <= '0; ps2_i16_clamped <= '0; ps2_old_res <= '0;
 
             hdr_idx <= '0; feed_idx <= '0; feed_rd_v <= 1'b0;
             for (int k = 0; k < 6; k++) tile_scales[k] <= '0;
@@ -727,6 +748,12 @@ module ddr3_seq_axi #(
 
             if (state != ST_IDLE) cycle_cnt <= cycle_cnt + 32'd1;
 
+            // Latch AXI errors from registered done/error flags (short path)
+            if ((dma_done && dma_error) || (gqa_done && gqa_error)) begin
+                step_err     <= 1'b1;
+                error_sticky <= 1'b1;
+            end
+
             if (rms_m_valid) begin
                 rms_wr_idx <= rms_m_last ? 10'd0 : (rms_wr_idx + 10'd1);
             end
@@ -746,6 +773,19 @@ module ddr3_seq_axi #(
                 ps0_acc_p   <= mac_out_acc >>> p_sh;
                 ps0_rem_rsh <= eff_rsh - p_sh;
             end
+
+            ps2_valid <= psr_valid;
+            ps2_last <= psr_last;
+            ps2_row <= psr_row;
+            ps2_i32_val <= psr_i32_val;
+            ps2_i16_clamped <= psr_i16_clamped;
+            ps2_old_res <= psr_old_res;
+
+            psr_valid <= ps1_valid;
+            psr_last <= ps1_last;
+            psr_row <= ps1_row;
+            psr_res_ext <= ps1_res_ext;
+            psr_old_res <= ps1_old_res;
 
             ps1_valid   <= ps0_valid;
             ps1_last    <= ps0_last;
@@ -775,6 +815,7 @@ module ddr3_seq_axi #(
                         req_token_reg <= infer_req_token;
                         req_pos_reg   <= infer_req_pos[10:0];
                         cycle_cnt     <= 32'd0;
+                        step_err      <= 1'b0;
                         dma_start_seq <= 1'b1;
                         dma_addr_seq  <= HDR_BASE;
                         dma_beats_seq <= 24'(2 + NUM_LAYERS * 8);
@@ -1003,7 +1044,7 @@ module ddr3_seq_axi #(
                 ST_GEMV_RUN: begin
                     if (dma_done) gemv_dma_done <= 1'b1;
                     if (mac_busy) gemv_mac_started <= 1'b1;
-                    if ((gemv_dma_done || dma_done) && gemv_mac_started && !mac_busy && !ps0_valid && !ps1_valid && ((cur_dest != DEST_GATE) || !sw_busy)) begin
+                    if ((gemv_dma_done || dma_done) && gemv_mac_started && !mac_busy && !ps0_valid && !ps1_valid && !psr_valid && !ps2_valid && ((cur_dest != DEST_GATE) || !sw_busy)) begin
                         case (cur_dest)
                             DEST_Q: begin
                                 cur_dest <= DEST_K;
@@ -1062,6 +1103,14 @@ module ddr3_seq_axi #(
                         if (!rope_is_k) begin
                             rope_is_k  <= 1'b1;
                             rope_start <= 1'b1;
+                        end else if (step_err) begin
+                            // Failed step: skip KV write/attention, keep pipeline draining
+                            norm_kind   <= GAM_BYPASS_CTX;
+                            rms_bypass  <= 1'b1;
+                            feed_idx    <= 10'd0;
+                            feed_rd_v   <= 1'b0;
+                            rms_started <= 1'b0;
+                            state       <= ST_RMS_FEED;
                         end else begin
                             gqa_start <= 1'b1;
                             state     <= ST_GQA_RUN;
@@ -1093,7 +1142,8 @@ module ddr3_seq_axi #(
                 ST_WAIT_ARGMAX: begin
                     if (arg_done_seen) begin
                         infer_resp_valid  <= 1'b1;
-                        infer_resp_token  <= arg_tok_latch;
+                        infer_resp_error  <= step_err;
+                        infer_resp_token  <= step_err ? 16'hFFFF : arg_tok_latch;
                         infer_resp_cycles <= cycle_cnt;
                         arg_done_seen     <= 1'b0;
                         state             <= ST_IDLE;

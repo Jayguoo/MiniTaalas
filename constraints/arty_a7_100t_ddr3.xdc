@@ -23,3 +23,17 @@ set_property -dict { PACKAGE_PIN T10   IOSTANDARD LVCMOS33 } [get_ports { led[3]
 ## Configuration Voltage & Bank Select (Required for Artix-7 Bitstream DRC)
 set_property CFGBVS VCCO [current_design]
 set_property CONFIG_VOLTAGE 3.3 [current_design]
+
+## ---------------------------------------------------------------------------
+## Asynchronous / non-timed board I/O (no source-synchronous or DDR3 data paths).
+## MIG DDR3 pins, sys_clk_i and MIG internal resets are timed by the MIG XDC
+## and are intentionally NOT covered here.
+## ---------------------------------------------------------------------------
+## BTN0 -> MIG sys_rst (active-low into MIG; MIG synchronizes it internally)
+set_false_path -from [get_ports { btn_rst }]
+## FT2232HQ UART RX pin: asynchronous; captured by 2-FF ASYNC_REG sync in uart_rx_tx
+set_false_path -from [get_ports { uart_txd_in }]
+## UART TX, status LEDs and DDR3 reset_n pin are registered/slow outputs with no external timing
+set_false_path -to [get_ports { uart_rxd_out }]
+set_false_path -to [get_ports { led[*] }]
+set_false_path -to [get_ports { ddr3_reset_n }]

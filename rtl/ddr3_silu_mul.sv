@@ -78,6 +78,11 @@ module ddr3_silu_mul #(
     logic [2:0]         p1_frac;
     logic               p1_ge8, p1_neg;
 
+    logic               p1b_valid, p1b_last;
+    logic [10:0]        p1b_idx;
+    logic signed [15:0] p1b_gate, p1b_up;
+    logic [16:0]        p1b_sig_signed;
+
     logic               p2_valid, p2_last;
     logic [10:0]        p2_idx;
     logic signed [15:0] p2_up;
@@ -86,6 +91,11 @@ module ddr3_silu_mul #(
     logic               p3_valid, p3_last;
     logic [10:0]        p3_idx;
     logic signed [33:0] p3_swiglu_prod;
+
+ logic p4_valid, p4_last;
+ logic [10:0] p4_idx;
+ logic signed [23:0] p4_q8_val;
+ logic [23:0] p4_abs_val;
 
     logic [10:0]        em_idx;
     logic               em_fetch_done;
@@ -128,8 +138,8 @@ module ddr3_silu_mul #(
         if ((state == ST_STREAM_UP) && s_valid) begin
             gate_rd_reg <= gate_buf[s_row[10:0]];
         end
-        if (p3_valid) begin
-            swiglu_buf[p3_idx] <= p3_q8_val;
+        if (p4_valid) begin
+            swiglu_buf[p4_idx] <= p4_q8_val;
         end
         if ((state == ST_EMIT) && !em_fetch_done) begin
             swiglu_rd_reg <= swiglu_buf[em_idx];
@@ -148,8 +158,10 @@ module ddr3_silu_mul #(
             p0_valid       <= 1'b0; p0_last <= 1'b0; p0_idx <= '0; p0_up <= '0;
             p1_valid       <= 1'b0; p1_last <= 1'b0; p1_idx <= '0; p1_gate <= '0; p1_up <= '0;
             p1_sig0        <= '0; p1_sig1 <= '0; p1_frac <= '0; p1_ge8 <= 1'b0; p1_neg <= 1'b0;
+            p1b_valid      <= 1'b0; p1b_last <= 1'b0; p1b_idx <= '0; p1b_gate <= '0; p1b_up <= '0; p1b_sig_signed <= '0;
             p2_valid       <= 1'b0; p2_last <= 1'b0; p2_idx <= '0; p2_up <= '0; p2_silu_prod <= '0;
             p3_valid       <= 1'b0; p3_last <= 1'b0; p3_idx <= '0; p3_swiglu_prod <= '0;
+            p4_valid       <= 1'b0; p4_last <= 1'b0; p4_idx <= '0; p4_q8_val <= '0; p4_abs_val <= '0;
             em_idx         <= '0; em_fetch_done <= 1'b0;
             em0_valid      <= 1'b0; em0_last <= 1'b0; em0_idx <= '0;
             em1_valid      <= 1'b0; em1_last <= 1'b0; em1_idx <= '0; em1_qprod <= '0;
@@ -160,8 +172,10 @@ module ddr3_silu_mul #(
 
             p0_valid <= (state == ST_STREAM_UP) && s_valid;
             p1_valid <= p0_valid;
-            p2_valid <= p1_valid;
+            p1b_valid <= p1_valid;
+            p2_valid <= p1b_valid;
             p3_valid <= p2_valid;
+            p4_valid <= p3_valid;
 
             if (p0_valid) begin
                 logic [15:0] g_abs;
@@ -186,10 +200,18 @@ module ddr3_silu_mul #(
                 diff_s     = p1_sig1 - p1_sig0;
                 sig_abs    = p1_ge8 ? 16'd65535 : (p1_sig0 + 16'(({3'd0, diff_s} * {16'd0, p1_frac}) >> 3));
                 sig_signed = p1_neg ? (17'd65536 - {1'b0, sig_abs}) : {1'b0, sig_abs};
-                p2_idx       <= p1_idx;
-                p2_last      <= p1_last;
-                p2_up        <= p1_up;
-                p2_silu_prod <= 34'(p1_gate) * $signed({1'b0, sig_signed});
+                p1b_idx        <= p1_idx;
+                p1b_last       <= p1_last;
+                p1b_up         <= p1_up;
+                p1b_gate       <= p1_gate;
+                p1b_sig_signed <= sig_signed;
+            end
+
+            if (p1b_valid) begin
+                p2_idx       <= p1b_idx;
+                p2_last      <= p1b_last;
+                p2_up        <= p1b_up;
+                p2_silu_prod <= 34'(p1b_gate) * $signed({1'b0, p1b_sig_signed});
             end
 
             if (p2_valid) begin
@@ -205,8 +227,14 @@ module ddr3_silu_mul #(
             end
 
             if (p3_valid) begin
-                if (p3_abs_val > max_abs) begin
-                    max_abs <= p3_abs_val;
+                p4_idx <= p3_idx;
+                p4_last <= p3_last;
+                p4_q8_val <= p3_q8_val;
+                p4_abs_val <= p3_abs_val;
+            end
+            if (p4_valid) begin
+                if (p4_abs_val > max_abs) begin
+                    max_abs <= p4_abs_val;
                 end
             end
 
@@ -239,7 +267,7 @@ module ddr3_silu_mul #(
                 end
 
                 ST_DRAIN_UP: begin
-                    if (p3_valid && p3_last) begin
+                    if (p4_valid && p4_last) begin
                         div_rem  <= 24'd0;
                         div_quot <= 32'd2130706432; // 127 << 24
                         div_cnt  <= 6'd0;

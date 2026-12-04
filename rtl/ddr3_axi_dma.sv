@@ -26,6 +26,7 @@ module ddr3_axi_dma #(
     input  logic [23:0]             total_beats, // Number of 128-bit beats (>= 1)
     output logic                    busy,
     output logic                    done,
+    output logic                    error,       // Non-OKAY RRESP seen; valid with done
 
     // AXI4-Stream Beat Output
     output logic                    m_beat_valid,
@@ -49,9 +50,9 @@ module ddr3_axi_dma #(
     // AXI4 Master Read Data Channel
     /* verilator lint_off UNUSEDSIGNAL */
     input  logic [ID_WIDTH-1:0]     m_axi_rid,
-    input  logic [1:0]              m_axi_rresp,
     input  logic                    m_axi_rlast,
     /* verilator lint_on UNUSEDSIGNAL */
+    input  logic [1:0]              m_axi_rresp,
     input  logic [DATA_WIDTH-1:0]   m_axi_rdata,
     input  logic                    m_axi_rvalid,
     output logic                    m_axi_rready
@@ -99,6 +100,11 @@ module ddr3_axi_dma #(
     assign m_axi_rready = 1'b1;
     assign busy         = active;
 
+    // Sticky RRESP error for the current transfer (cleared on accepted start).
+    // Data keeps draining so the stream and AXI R channel never deadlock.
+    logic rd_err;
+    assign error = done && rd_err;
+
     // Compute maximal burst up to next 4 KB boundary
     logic [8:0] next_burst_beats;
     always_comb begin
@@ -124,6 +130,7 @@ module ddr3_axi_dma #(
         if (!rst_n) begin
             active            <= 1'b0;
             done              <= 1'b0;
+            rd_err            <= 1'b0;
             ar_cur_addr       <= '0;
             ar_rem_beats      <= '0;
             out_rem_beats     <= '0;
@@ -143,11 +150,13 @@ module ddr3_axi_dma #(
             m_beat_last       <= 1'b0;
         end else begin
             done <= 1'b0;
+            if (r_fire && m_axi_rresp[1]) rd_err <= 1'b1;
 
             // ----------------------------------------------------------------
             // 1. AXI4 Read Address Scheduler (4 KB-safe)
             // ----------------------------------------------------------------
             if (start && !active) begin
+                rd_err <= 1'b0;
                 if (total_beats == 24'd0) begin
                     done <= 1'b1;
                 end else begin

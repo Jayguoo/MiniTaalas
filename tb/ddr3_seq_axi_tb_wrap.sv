@@ -21,9 +21,21 @@ module ddr3_seq_axi_tb_wrap #(
     output logic        infer_resp_valid,
     output logic [15:0] infer_resp_token,
     output logic [31:0] infer_resp_cycles,
+    output logic        infer_resp_error,
+    output logic        error_sticky,
     output logic        busy,
     output logic [3:0]  dbg_state,
-    output logic [4:0]  dbg_layer
+    output logic [4:0]  dbg_layer,
+    // Error injection (counters reset on each infer request)
+    input  logic        inj_rd_en,
+    input  logic [15:0] inj_rd_burst,   // Nth AR burst of the step (0-based)
+    input  logic [1:0]  inj_rd_where,   // 0=first, 1=middle, 2=last beat of burst
+    input  logic [1:0]  inj_rd_resp,    // 2=SLVERR, 3=DECERR
+    input  logic        inj_wr_en,
+    input  logic [15:0] inj_wr_burst,    // Nth write burst of the step (0-based)
+    input  logic [1:0]  inj_wr_resp,
+    output logic [15:0] dbg_rd_bursts,
+    output logic [15:0] dbg_wr_bursts
 );
 
     logic [3:0]   m_axi_arid, m_axi_awid, m_axi_rid, m_axi_bid;
@@ -51,6 +63,8 @@ module ddr3_seq_axi_tb_wrap #(
         .infer_resp_valid  (infer_resp_valid),
         .infer_resp_token  (infer_resp_token),
         .infer_resp_cycles (infer_resp_cycles),
+        .infer_resp_error  (infer_resp_error),
+        .error_sticky      (error_sticky),
         .busy              (busy),
         .m_axi_arid        (m_axi_arid),
         .m_axi_araddr      (m_axi_araddr),
@@ -153,6 +167,9 @@ module ddr3_seq_axi_tb_wrap #(
     logic [27:0] wr_addr;
     logic [7:0]  wr_len;
     logic [7:0]  wr_cnt;
+    logic [8:0]  rd_len;
+    logic [8:0]  rd_beat_idx;
+    assign rd_beat_idx = rd_len - rd_rem;
 
     assign m_axi_arready = !rd_active && lfsr[0];
     assign m_axi_awready = !wr_aw_seen && !m_axi_bvalid && lfsr[1];
@@ -173,11 +190,18 @@ module ddr3_seq_axi_tb_wrap #(
             wr_addr      <= '0;
             wr_len       <= '0;
             wr_cnt       <= '0;
+            rd_len       <= '0;
+            dbg_rd_bursts <= '0;
+            dbg_wr_bursts <= '0;
             m_axi_bvalid <= 1'b0;
             m_axi_bresp  <= 2'b00;
             m_axi_bid    <= 4'd0;
         end else begin
             lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
+            if (infer_req_valid && !busy) begin
+                dbg_rd_bursts <= '0;
+                dbg_wr_bursts <= '0;
+            end
 
             if (m_axi_rvalid && m_axi_rready) begin
                 m_axi_rvalid <= 1'b0;
@@ -194,11 +218,19 @@ module ddr3_seq_axi_tb_wrap #(
                 rd_active <= 1'b1;
                 rd_addr   <= m_axi_araddr;
                 rd_rem    <= {1'b0, m_axi_arlen} + 9'd1;
+                rd_len    <= {1'b0, m_axi_arlen} + 9'd1;
+                dbg_rd_bursts <= dbg_rd_bursts + 16'd1;
                 m_axi_rid <= m_axi_arid;
             end else if (rd_active && (!m_axi_rvalid || m_axi_rready)) begin
                 m_axi_rvalid <= 1'b1;
                 m_axi_rdata  <= read_mem(rd_addr);
                 m_axi_rlast  <= (rd_rem == 9'd1);
+                m_axi_rresp  <= 2'b00;
+                if (inj_rd_en && (inj_rd_burst + 16'd1 == dbg_rd_bursts) &&
+                    ((inj_rd_where == 2'd0 && rd_beat_idx == 9'd0) ||
+                     (inj_rd_where == 2'd1 && rd_beat_idx == (rd_len >> 1)) ||
+                     (inj_rd_where == 2'd2 && rd_rem == 9'd1)))
+                    m_axi_rresp <= inj_rd_resp;
                 rd_addr      <= rd_addr + 28'd16;
                 rd_rem       <= rd_rem - 9'd1;
                 if (rd_rem == 9'd1) begin
@@ -219,6 +251,7 @@ module ddr3_seq_axi_tb_wrap #(
                     $fatal(1, "AXI4 WRITE crossed 4KB page boundary: addr=0x%h len=%0d", m_axi_awaddr, m_axi_awlen);
                 end
                 wr_aw_seen <= 1'b1;
+                dbg_wr_bursts <= dbg_wr_bursts + 16'd1;
                 wr_addr    <= m_axi_awaddr;
                 wr_len     <= m_axi_awlen;
                 wr_cnt     <= 8'd0;
@@ -233,6 +266,7 @@ module ddr3_seq_axi_tb_wrap #(
                     if (!m_axi_wlast) $fatal(1, "Expected WLAST on final write beat");
                     wr_aw_seen   <= 1'b0;
                     m_axi_bvalid <= 1'b1;
+                    m_axi_bresp  <= (inj_wr_en && (inj_wr_burst + 16'd1 == dbg_wr_bursts)) ? inj_wr_resp : 2'b00;
                 end
             end
         end

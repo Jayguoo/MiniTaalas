@@ -1,9 +1,132 @@
+import importlib.util
+from pathlib import Path
 import random
 import struct
+import tempfile
+from unittest.mock import patch
 import zlib
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge
+from cocotb.triggers import with_timeout
+
+
+def test_host_v2_frames():
+    spec = importlib.util.spec_from_file_location("ddr3_host", Path(__file__).resolve().parents[1] / "python/ddr3_host.py")
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+
+    class Serial:
+        def __init__(self, error=0, flip=None, truncate=False):
+            self.error, self.flip, self.truncate = error, flip, truncate
+            self.closed = False
+
+        def write(self, request):
+            command = request[1]
+            data = request[12:] if command == 0x22 else bytes(range(16))
+            prefix = bytes((0x5a, command))
+            status = bytes((self.error,))
+            crc = zlib.crc32(prefix + request[2:8] + data + status).to_bytes(4, "big")
+            self.response = bytearray(prefix + (data if command == 0x23 else b"") + status + crc)
+            if self.flip is not None:
+                self.response[self.flip] ^= 1
+            if self.truncate:
+                self.response.pop()
+            return len(request)
+
+        def read(self, n):
+            result = self.response[:n]
+            del self.response[:n]
+            return bytes(result)
+
+        def close(self):
+            self.closed = True
+
+    for read in (False, True):
+        def run(ser):
+            return host.read_beats(ser, 0x1000, 16) if read else host.write_beats(ser, 0x1000, bytes(range(16)))
+        run(Serial())
+        for status in (2, 3):
+            for flip in (None, -5, 0, 1, -1):
+                ser = Serial(status, flip)
+                try:
+                    run(ser)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("corrupted or failed transaction accepted")
+        ser = Serial(truncate=True)
+        try:
+            run(ser)
+        except TimeoutError:
+            assert ser.closed
+        else:
+            raise AssertionError("truncated response accepted")
+
+
+def test_host_fail_closed():
+    spec = importlib.util.spec_from_file_location("ddr3_host", Path(__file__).resolve().parents[1] / "python/ddr3_host.py")
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+
+    class Serial:
+        def __init__(self, response=b"", short=False):
+            self.response, self.short, self.closed, self.writes = response, short, False, 0
+        def write(self, data):
+            self.writes += 1
+            return len(data) - int(self.short)
+        def read(self, n):
+            data, self.response = self.response[:n], self.response[n:]
+            return data
+        def close(self):
+            self.closed = True
+
+    for response, short, expected in ((b"", False, TimeoutError), (b"\x00" * 7, False, RuntimeError),
+                                      (b"", True, TimeoutError)):
+        ser = Serial(response, short)
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(bytes(16))
+            f.flush()
+            try:
+                host.run_upload(ser, f.name, 0, False)
+            except expected:
+                assert ser.closed and ser.writes == 1
+            else:
+                raise AssertionError("upload accepted failure")
+
+    for addr, size in ((-16, 16), (1, 16), (0x10000000, 16), (0x0ffffff0, 32), (0, 0)):
+        for reading in (False, True):
+            ser = Serial()
+            try:
+                if reading:
+                    host.read_beats(ser, addr, size)
+                else:
+                    host.write_beats(ser, addr, bytes(size))
+            except ValueError:
+                assert ser.writes == 0
+            else:
+                raise AssertionError("out-of-range request accepted")
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(bytes(17))
+        f.flush()
+        ser = Serial()
+        try:
+            host.run_upload(ser, f.name, 0x0ffffff0, False, chunk_kb=1)
+        except ValueError:
+            assert ser.writes == 0
+        else:
+            raise AssertionError("out-of-range padded upload accepted")
+
+    for response in (b"", b"\x00" * 6, b"\x5a\x01\x03\x10\x00\x01" + b"\x00" * 6):
+        ser = Serial(response)
+        with patch.object(host, "open_uart", return_value=ser) as opened:
+            try:
+                host.open_negotiated_uart("test", 6000000)
+            except (TimeoutError, RuntimeError):
+                assert ser.closed and opened.call_count == 1
+                assert ser.writes <= 2
+            else:
+                raise AssertionError("negotiation accepted failure")
 
 
 class SparseAxi4Memory:
@@ -12,6 +135,9 @@ class SparseAxi4Memory:
     def __init__(self, size_bytes: int = 256 * 1024 * 1024):
         self.size_bytes = size_bytes
         self.mem: dict[int, int] = {}
+        self.write_errors = {}
+        self.read_errors = {}
+        self.transactions = 0
 
     def write_word16(self, addr: int, val_128: int, wstrb: int = 0xFFFF):
         assert (addr & 0xF) == 0 and 0 <= addr < self.size_bytes, f"Bad AXI write addr 0x{addr:x}"
@@ -63,6 +189,7 @@ async def axi4_slave_worker(dut, mem: SparseAxi4Memory, backpressure: bool = Tru
         await RisingEdge(dut.clk)
 
         if int(dut.m_axi_awvalid.value) == 1 and aw_rdy == 1:
+            mem.transactions += 1
             addr = int(dut.m_axi_awaddr.value)
             alen = int(dut.m_axi_awlen.value)
             awid = int(dut.m_axi_awid.value)
@@ -81,17 +208,19 @@ async def axi4_slave_worker(dut, mem: SparseAxi4Memory, backpressure: bool = Tru
                 wdata, wstrb, wlast = w_queue.pop(0)
                 assert wlast == (1 if b == alen else 0), f"Bad WLAST at beat {b}/{alen}"
                 mem.write_word16(addr + b * 16, wdata, wstrb)
-            b_pending.append(awid)
+            b_pending.append((awid, mem.write_errors.get(addr, 0)))
 
         if int(dut.m_axi_bvalid.value) == 1 and int(dut.m_axi_bready.value) == 1:
             dut.m_axi_bvalid.value = 0
 
         if int(dut.m_axi_bvalid.value) == 0 and b_pending:
-            dut.m_axi_bid.value = b_pending.pop(0)
-            dut.m_axi_bresp.value = 0
+            bid, bresp = b_pending.pop(0)
+            dut.m_axi_bid.value = bid
+            dut.m_axi_bresp.value = bresp
             dut.m_axi_bvalid.value = 1
 
         if int(dut.m_axi_arvalid.value) == 1 and ar_rdy == 1:
+            mem.transactions += 1
             addr = int(dut.m_axi_araddr.value)
             alen = int(dut.m_axi_arlen.value)
             arid = int(dut.m_axi_arid.value)
@@ -99,16 +228,17 @@ async def axi4_slave_worker(dut, mem: SparseAxi4Memory, backpressure: bool = Tru
             end_page = (addr + alen * 16) >> 12
             assert start_page == end_page, f"AXI4 read crossed 4KB boundary: 0x{addr:x} len={alen}"
             for b in range(alen + 1):
-                ar_queue.append((arid, mem.read_word16(addr + b * 16), b == alen))
+                ar_queue.append((arid, mem.read_word16(addr + b * 16), b == alen,
+                                 mem.read_errors.get(addr + b * 16, 0)))
 
         if int(dut.m_axi_rvalid.value) == 1 and int(dut.m_axi_rready.value) == 1:
             dut.m_axi_rvalid.value = 0
 
         if int(dut.m_axi_rvalid.value) == 0 and ar_queue:
-            rid, rdata, rlast = ar_queue.pop(0)
+            rid, rdata, rlast, rresp = ar_queue.pop(0)
             dut.m_axi_rid.value = rid
             dut.m_axi_rdata.value = rdata
-            dut.m_axi_rresp.value = 0
+            dut.m_axi_rresp.value = rresp
             dut.m_axi_rlast.value = 1 if rlast else 0
             dut.m_axi_rvalid.value = 1
 
@@ -137,6 +267,8 @@ async def recv_bytes(dut, count: int) -> bytes:
 @cocotb.test()
 async def test_axi_uart_ddr3_loader_rw_and_crc(dut):
     """Verify PING, boundary-crossing WRITE/READ, CRC32 integrity, and 256MB edge addressing."""
+    test_host_v2_frames()
+    test_host_fail_closed()
     cocotb.start_soon(Clock(dut.clk, 12, unit="ns").start())
     mem = SparseAxi4Memory()
     cocotb.start_soon(axi4_slave_worker(dut, mem, backpressure=True))
@@ -154,6 +286,57 @@ async def test_axi_uart_ddr3_loader_rw_and_crc(dut):
         await RisingEdge(dut.clk)
     dut.rst_n.value = 1
     await RisingEdge(dut.clk)
+
+    # Error on a middle beat must not stop consuming the command or corrupt framing.
+    payload = bytes(range(48))
+    for code in (2, 3):
+        mem.write_errors[0x1010] = code
+        request = struct.pack(">BBIH", 0xA5, 0x12, 0x1000, 2)
+        await send_bytes(dut, request + payload)
+        response = await recv_bytes(dut, 7)
+        assert response[:3] == bytes((0x5a, 0x12, code))
+        assert int.from_bytes(response[-4:], "big") == zlib.crc32(response[:2] + request[2:] + payload + response[2:3])
+        mem.write_errors.clear()
+        mem.read_errors[0x1010] = code
+        request = struct.pack(">BBIH", 0xA5, 0x13, 0x1000, 2)
+        await send_bytes(dut, request)
+        response = await recv_bytes(dut, 55)
+        assert response[:2] == b"\x5a\x13"
+        assert response[-5] == code
+        assert int.from_bytes(response[-4:], "big") == zlib.crc32(response[:2] + request[2:] + response[2:-4])
+        mem.read_errors.clear()
+
+    # Invalid requests drain their bounded payload or return bounded read data, without AXI.
+    for cmd in (0x02, 0x03, 0x12, 0x13):
+        for address, count in ((1, 0), (0x10000000, 0), (0x0ffffff0, 1), (0xfffffff0, 1), (0x0ffff000, 0x100)):
+            request = struct.pack(">BBIH", 0xa5, cmd, address, count)
+            writing = cmd in (0x02, 0x12)
+            body = bytes((count + 1) * 16)
+            previous = mem.transactions
+            await send_bytes(dut, request + (body if writing else b""))
+            length = (7 if cmd == 0x12 else 6) if writing else 2 + len(body) + (5 if cmd == 0x13 else 4)
+            response = await recv_bytes(dut, length)
+            assert mem.transactions == previous
+            if cmd == 0x12:
+                assert response[:3] == b"\x5a\x12\x03"
+                assert int.from_bytes(response[-4:], "big") == zlib.crc32(response[:2] + request[2:] + body + response[2:3])
+            elif cmd == 0x13:
+                assert response[:2] == b"\x5a\x13" and response[-5] == 3
+                assert int.from_bytes(response[-4:], "big") == zlib.crc32(response[:2] + request[2:] + response[2:-4])
+            elif writing:
+                assert response[:2] == b"\x5a\x82"
+            else:
+                assert response[:2] == b"\x5a\x03"
+                assert int.from_bytes(response[-4:], "big") != zlib.crc32(response[2:-4])
+
+    # V2 success frames protect request identity, payload, and status.
+    for cmd in (0x12, 0x13):
+        request = struct.pack(">BBIH", 0xA5, cmd, 0x1000, 2)
+        await send_bytes(dut, request + (payload if cmd == 0x12 else b""))
+        response = await recv_bytes(dut, 7 if cmd == 0x12 else 55)
+        body = payload if cmd == 0x12 else response[2:-5]
+        assert response[:2] == bytes((0x5a, cmd)) and response[-5] == 0
+        assert int.from_bytes(response[-4:], "big") == zlib.crc32(response[:2] + request[2:] + body + response[-5:-4])
 
     # 1. PING command
     dut._log.info("Step 1: PING")
@@ -253,3 +436,101 @@ async def test_axi_uart_ddr3_loader_rw_and_crc(dut):
         assert int(dut.baud_hz_out.value) == 3_000_000, (
             f"Expected auto-revert to 3000000, got {int(dut.baud_hz_out.value)}"
         )
+
+
+def v3(cmd, addr, count_m1):
+    hdr = struct.pack(">BBIH", 0xA5, cmd, addr, count_m1)
+    return hdr + struct.pack(">I", zlib.crc32(hdr))
+
+
+async def recv_timeout(dut, count, ns=2_000_000):
+    return await with_timeout(recv_bytes(dut, count), ns, "ns")
+
+
+async def send_timeout(dut, data, ns=20_000_000, gap=0):
+    await with_timeout(send_bytes(dut, data, gap_cycles=gap), ns, "ns")
+
+
+def count_axi(dut, mem):
+    """Spawn a monitor counting any AW/W/AR valid asserted, independent of ready."""
+    seen = {"n": 0}
+
+    async def mon():
+        while True:
+            await RisingEdge(dut.clk)
+            if int(dut.m_axi_awvalid.value) or int(dut.m_axi_wvalid.value) or int(dut.m_axi_arvalid.value):
+                seen["n"] += 1
+    return seen, cocotb.start_soon(mon())
+
+
+@cocotb.test()
+async def test_loader_v3_header_crc(dut):
+    """v3 header CRC: good frames work; any addr/len/crc bit flip is rejected with zero AXI activity."""
+    cocotb.start_soon(Clock(dut.clk, 12, unit="ns").start())
+    mem = SparseAxi4Memory()
+    cocotb.start_soon(axi4_slave_worker(dut, mem, backpressure=True))
+    dut.rst_n.value = 0
+    dut.init_calib_complete.value = 1
+    dut.mmcm_locked.value = 1
+    dut.rx_valid.value = 0
+    dut.rx_data.value = 0
+    dut.tx_ready.value = 0
+    dut.infer_resp_valid.value = 0
+    dut.infer_resp_token.value = 0
+    dut.infer_resp_cycles.value = 0
+    for _ in range(5):
+        await RisingEdge(dut.clk)
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+    seen, _mon = count_axi(dut, mem)
+
+    # Good v3 write/read round trip.
+    payload = bytes((i * 7 + 3) & 0xFF for i in range(48))
+    req = v3(0x22, 0x2000, 2)
+    await send_timeout(dut, req + payload, gap=4)
+    resp = await recv_timeout(dut, 7)
+    assert resp[:3] == b"\x5a\x22\x00"
+    assert int.from_bytes(resp[-4:], "big") == zlib.crc32(resp[:2] + req[2:8] + payload + resp[2:3])
+    req = v3(0x23, 0x2000, 2)
+    await send_timeout(dut, req)
+    resp = await recv_timeout(dut, 55)
+    assert resp[:2] == b"\x5a\x23" and resp[2:50] == payload and resp[50] == 0
+    assert int.from_bytes(resp[-4:], "big") == zlib.crc32(resp[:2] + req[2:8] + resp[2:50] + resp[50:51])
+
+    dut._log.info("good rt done")
+    # Corruption: every single-bit flip of addr(32), count(16), and crc(32) bits is rejected, no AXI.
+    base = seen["n"]
+    txn = mem.transactions
+    flips = [8 * 2 + b for b in range(32)] + [8 * 6 + b for b in range(16)] + [8 * 8 + b for b in (0, 7, 15, 31)]
+    for cmd in (0x22, 0x23):
+        for bit in flips:
+            good = bytearray(v3(cmd, 0x3000, 1))
+            good[bit // 8] ^= 0x80 >> (bit % 8)
+            body = bytes(32) if cmd == 0x22 else b""
+            # extra trailing payload (incl. length-flipped overrun) must be drained, never executed
+            await send_timeout(dut, bytes(good) + body)
+            resp = await recv_timeout(dut, 7)
+            assert resp[:3] == bytes((0x5a, cmd | 0x80, 0x04)), (cmd, bit, resp.hex())
+            exp = zlib.crc32(resp[:3])
+            assert int.from_bytes(resp[3:], "big") == exp
+            assert seen["n"] == base and mem.transactions == txn, f"AXI activity on corrupt header cmd={cmd:#x} bit={bit}"
+    dut._log.info("flips done")
+    # still alive afterwards
+    await send_timeout(dut, bytes([0xA5, 0x01]))
+    assert (await recv_timeout(dut, 6))[:2] == b"\x5a\x01"
+    assert seen["n"] == base
+
+    # Max count 0xffff (1 MiB) with a corrupted header CRC: rejected immediately, no AXI, no 1 MiB readback.
+    txn = mem.transactions
+    for cmd in (0x22, 0x23):
+        bad = bytearray(v3(cmd, 0x00001000, 0xFFFF))
+        bad[-1] ^= 1
+        await send_timeout(dut, bytes(bad))
+        resp = await recv_timeout(dut, 7)
+        assert resp[:3] == bytes((0x5a, cmd | 0x80, 0x04)) and mem.transactions == txn and seen["n"] == base
+    # Max count with valid CRC but out-of-range address: status 3 path (write drains 1 MiB; read returns 1 MiB).
+    # Covered at small counts by the legacy test; full 1 MiB frames are too slow for cocotb.
+
+async def _wait_cycles(dut, n):
+    for _ in range(n):
+        await RisingEdge(dut.clk)

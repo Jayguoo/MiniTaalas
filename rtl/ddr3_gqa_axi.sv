@@ -32,6 +32,7 @@ module ddr3_gqa_axi #(
     input  logic [10:0]        cur_pos,     // 0 .. 2047
     output logic               busy,
     output logic               done,
+    output logic               error,       // non-OKAY BRESP on KV write; held until next start
 
     // On-chip Query / Key / Value vector read ports (post-RoPE Q & K, raw V)
     output logic               q_re,
@@ -259,6 +260,9 @@ module ddr3_gqa_axi #(
     logic        qk_fin_write;
     logic [10:0] qk_fin_pos;
     logic signed [15:0] qk_sc0, qk_sc1, qk_sc2;
+    logic        fin0_valid;
+    logic [10:0] fin0_pos;
+    logic signed [39:0] fin0_ndot0, fin0_ndot1, fin0_ndot2;
 
     always_comb begin
         score_we     = 1'b0;
@@ -291,6 +295,7 @@ module ddr3_gqa_axi #(
         if (!rst_n) begin
             state         <= ST_IDLE;
             done          <= 1'b0;
+            error         <= 1'b0;
             cfg_layer     <= '0;
             cfg_pos       <= '0;
             kv_head       <= '0;
@@ -327,6 +332,8 @@ module ddr3_gqa_axi #(
             sp0_valid <= 1'b0; sp0_is_val <= 1'b0; sp0_last_beat <= 1'b0;
             sp0_pos <= '0; sp0_beat <= '0;
             qk_fin_write <= 1'b0; qk_fin_pos <= '0;
+            fin0_valid <= 1'b0; fin0_pos <= '0;
+            fin0_ndot0 <= '0; fin0_ndot1 <= '0; fin0_ndot2 <= '0;
             qk_sc0 <= '0; qk_sc1 <= '0; qk_sc2 <= '0;
             score_max0 <= '0; score_max1 <= '0; score_max2 <= '0;
 
@@ -358,6 +365,7 @@ module ddr3_gqa_axi #(
             v_re         <= 1'b0;
             out_we       <= 1'b0;
             qk_fin_write <= 1'b0;
+            fin0_valid   <= 1'b0;
             sp0_valid    <= 1'b0;
 
             // ----------------------------------------------------------------
@@ -382,24 +390,11 @@ module ddr3_gqa_axi #(
                     qk_dot2 <= ndot2;
 
                     if (sp0_last_beat) begin
-                        logic signed [15:0] s0, s1, s2;
-                        s0 = sat_i16_40(ndot0 >>> 11);
-                        s1 = sat_i16_40(ndot1 >>> 11);
-                        s2 = sat_i16_40(ndot2 >>> 11);
-                        qk_fin_write <= 1'b1;
-                        qk_fin_pos   <= sp0_pos;
-                        qk_sc0       <= s0;
-                        qk_sc1       <= s1;
-                        qk_sc2       <= s2;
-                        if (sp0_pos == 11'd0) begin
-                            score_max0 <= s0;
-                            score_max1 <= s1;
-                            score_max2 <= s2;
-                        end else begin
-                            if (s0 > score_max0) score_max0 <= s0;
-                            if (s1 > score_max1) score_max1 <= s1;
-                            if (s2 > score_max2) score_max2 <= s2;
-                        end
+                        fin0_valid <= 1'b1;
+                        fin0_pos   <= sp0_pos;
+                        fin0_ndot0 <= ndot0;
+                        fin0_ndot1 <= ndot1;
+                        fin0_ndot2 <= ndot2;
                     end
                 end else begin
                     for (int lane = 0; lane < 8; lane++) begin
@@ -412,9 +407,32 @@ module ddr3_gqa_axi #(
                 end
             end
 
+            // Finish stage: shift/saturate, score write, running max (one cycle after last beat)
+            if (fin0_valid) begin
+                logic signed [15:0] s0, s1, s2;
+                s0 = sat_i16_40(fin0_ndot0 >>> 11);
+                s1 = sat_i16_40(fin0_ndot1 >>> 11);
+                s2 = sat_i16_40(fin0_ndot2 >>> 11);
+                qk_fin_write <= 1'b1;
+                qk_fin_pos   <= fin0_pos;
+                qk_sc0       <= s0;
+                qk_sc1       <= s1;
+                qk_sc2       <= s2;
+                if (fin0_pos == 11'd0) begin
+                    score_max0 <= s0;
+                    score_max1 <= s1;
+                    score_max2 <= s2;
+                end else begin
+                    if (s0 > score_max0) score_max0 <= s0;
+                    if (s1 > score_max1) score_max1 <= s1;
+                    if (s2 > score_max2) score_max2 <= s2;
+                end
+            end
+
             case (state)
                 ST_IDLE: begin
                     if (start) begin
+                        error         <= 1'b0;
                         cfg_layer     <= layer_idx;
                         cfg_pos       <= cur_pos;
                         kv_head       <= 2'd0;
@@ -502,7 +520,12 @@ module ddr3_gqa_axi #(
                 ST_WR_KV_BWAIT: begin
                     if (m_axi_bvalid && m_axi_bready) begin
                         m_axi_bready <= 1'b0;
-                        if (!wr_is_v) begin
+                        if (m_axi_bresp[1]) begin
+                            // SLVERR/DECERR: abort, no further KV writes or attention
+                            error <= 1'b1;
+                            done  <= 1'b1;
+                            state <= ST_IDLE;
+                        end else if (!wr_is_v) begin
                             wr_is_v       <= 1'b1;
                             wr_beat_idx   <= 3'd0;
                             wr_dim_sub    <= 3'd0;
@@ -602,8 +625,8 @@ module ddr3_gqa_axi #(
 
                 // Compute exp(score - max_score) and accumulate sum_w0..2
                 ST_SOFTMAX_EXP: begin
-                    // Wait 1 extra cycle for final qk_fin_write before reading pos 0
-                    if (!qk_fin_write && !sp0_valid) begin
+                    // Wait for sp0 -> fin0 -> qk_fin_write drain before reading pos 0
+                    if (!qk_fin_write && !fin0_valid && !sp0_valid) begin
                         if (sm_pos <= cfg_pos) begin
                             sm_rd_valid <= 1'b1;
                             sm_rd_pos   <= sm_pos;
