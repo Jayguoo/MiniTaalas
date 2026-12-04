@@ -26,13 +26,11 @@ module ddr3_seq_axi #(
     // Token Step Interface (from axi_uart_ddr3_loader)
     input  logic        infer_req_valid,
     input  logic [15:0] infer_req_token,
-    /* verilator lint_off UNUSEDSIGNAL */
     input  logic [15:0] infer_req_pos,
-    /* verilator lint_on UNUSEDSIGNAL */
     output logic        infer_resp_valid,
     output logic [15:0] infer_resp_token,
     output logic [31:0] infer_resp_cycles,
-    output logic        infer_resp_error,  // step hit AXI SLVERR/DECERR; token is 16'hFFFF (invalid)
+    output logic        infer_resp_error,  // invalid request or AXI error; token is 16'hFFFF
     output logic        error_sticky,      // set on any AXI error, cleared only by reset
     output logic        busy,
 
@@ -816,12 +814,19 @@ module ddr3_seq_axi #(
                         req_pos_reg   <= infer_req_pos[10:0];
                         cycle_cnt     <= 32'd0;
                         step_err      <= 1'b0;
-                        dma_start_seq <= 1'b1;
-                        dma_addr_seq  <= HDR_BASE;
-                        dma_beats_seq <= 24'(2 + NUM_LAYERS * 8);
-                        hdr_idx       <= 8'd0;
-                        arg_done_seen <= 1'b0;
-                        state         <= ST_HDR_REQ;
+                        if (int'(infer_req_token) >= VOCAB_SIZE || infer_req_pos >= 16'd2048) begin
+                            infer_resp_valid  <= 1'b1;
+                            infer_resp_error  <= 1'b1;
+                            infer_resp_token  <= 16'hFFFF;
+                            infer_resp_cycles <= 32'd0;
+                        end else begin
+                            dma_start_seq <= 1'b1;
+                            dma_addr_seq  <= HDR_BASE;
+                            dma_beats_seq <= 24'(2 + NUM_LAYERS * 8);
+                            hdr_idx       <= 8'd0;
+                            arg_done_seen <= 1'b0;
+                            state         <= ST_HDR_REQ;
+                        end
                     end
                 end
 
@@ -844,7 +849,16 @@ module ddr3_seq_axi #(
                             desc_wdata <= dma_beat_data[63:0];
                         end
 
-                        if (dma_beat_last) begin
+                        if (!dma_beat_last) hdr_idx <= hdr_idx + 8'd1;
+                    end
+                    if (dma_done) begin
+                        if (dma_error) begin
+                            infer_resp_valid  <= 1'b1;
+                            infer_resp_error  <= 1'b1;
+                            infer_resp_token  <= 16'hFFFF;
+                            infer_resp_cycles <= cycle_cnt;
+                            state             <= ST_IDLE;
+                        end else begin
                             dma_start_seq   <= 1'b1;
                             dma_addr_seq    <= lm_addr + (({12'd0, req_token_reg} * {12'd0, lm_row_beats}) << 4);
                             dma_beats_seq   <= {8'd0, lm_row_beats};
@@ -852,8 +866,6 @@ module ddr3_seq_axi #(
                             emb_dim         <= 10'd0;
                             emb_unpack_busy <= 1'b0;
                             state           <= ST_EMB_REQ;
-                        end else begin
-                            hdr_idx <= hdr_idx + 8'd1;
                         end
                     end
                 end

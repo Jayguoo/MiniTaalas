@@ -94,6 +94,12 @@ sim-ddr3-silu:
 		VERILOG_SOURCES="$(PWD)/rtl/ddr3_silu_mul.sv" \
 		EXTRA_ARGS="-Wall -Wno-WIDTHTRUNC -GFFN_DIM=8" SIM=verilator
 
+.PHONY: sim-ddr3-dma-focused
+sim-ddr3-dma-focused:
+	$(MAKE) TOPLEVEL=ddr3_axi_dma MODULE=test_ddr3_axi_dma_focused \
+		VERILOG_SOURCES="$(PWD)/rtl/ddr3_axi_dma.sv" \
+		SIM_BUILD="$(PWD)/sim_build/dma_focused" EXTRA_ARGS="-Wall"
+
 sim-ddr3-llm:
 	$(MAKE) TOPLEVEL=ddr3_seq_axi_tb_wrap MODULE=test_ddr3_llm \
 		VERILOG_SOURCES="$(PWD)/rtl/ddr3_axi_dma.sv $(PWD)/rtl/ddr3_q4_mac32.sv $(PWD)/rtl/ddr3_rmsnorm.sv $(PWD)/rtl/ddr3_rope.sv $(PWD)/rtl/ddr3_silu_mul.sv $(PWD)/rtl/ddr3_gqa_axi.sv $(PWD)/rtl/argmax_unit.sv $(PWD)/rtl/ddr3_seq_axi.sv $(PWD)/tb/ddr3_seq_axi_tb_wrap.sv" \

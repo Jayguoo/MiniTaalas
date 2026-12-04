@@ -27,6 +27,117 @@ def pack_desc_u64(addr: int, w_base: float, mode_q8: int) -> int:
 
 
 @cocotb.test()
+async def test_request_bounds(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    dut.infer_req_valid.value = 0
+    dut.inj_rd_en.value = 0
+    dut.inj_wr_en.value = 0
+    for token, pos, valid in ((576, 0, False), (65535, 0, False), (0, 2048, False),
+                              (0, 65535, False), (575, 2047, True)):
+        dut.rst_n.value = 0
+        for _ in range(5):
+            await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+        dut.rst_n.value = 1
+        dut.infer_req_token.value = token
+        dut.infer_req_pos.value = pos
+        dut.infer_req_valid.value = 1
+        await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+        dut.infer_req_valid.value = 0
+        if valid:
+            assert not int(dut.infer_resp_valid.value)
+            for _ in range(20):
+                await RisingEdge(dut.clk)
+                await FallingEdge(dut.clk)
+                if int(dut.dbg_rd_bursts.value):
+                    break
+            assert int(dut.dbg_rd_bursts.value) > 0
+        else:
+            assert int(dut.infer_resp_valid.value)
+            assert int(dut.infer_resp_error.value) == 1
+            assert int(dut.infer_resp_token.value) == 0xffff
+            assert int(dut.dbg_rd_bursts.value) == 0
+            assert int(dut.dbg_wr_bursts.value) == 0
+            assert int(dut.error_sticky.value) == 0
+
+
+@cocotb.test()
+async def test_invalid_then_valid_request_without_reset(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    dut.rst_n.value = 0
+    dut.infer_req_valid.value = 0
+    dut.inj_rd_en.value = 0
+    dut.inj_wr_en.value = 0
+    for _ in range(5):
+        await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+    dut.infer_req_valid.value = 1
+    dut.infer_req_token.value = 0
+    dut.infer_req_pos.value = 2048
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    assert int(dut.infer_resp_valid.value) == 1
+    assert int(dut.infer_resp_error.value) == 1
+    assert int(dut.infer_resp_token.value) == 0xffff
+    assert int(dut.dbg_rd_bursts.value) == 0
+    assert int(dut.dbg_wr_bursts.value) == 0
+    dut.infer_req_token.value = 575
+    dut.infer_req_pos.value = 2047
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.infer_req_valid.value = 0
+    assert int(dut.infer_resp_valid.value) == 0
+    for _ in range(20):
+        await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+        if int(dut.dbg_rd_bursts.value):
+            break
+    assert int(dut.dbg_rd_bursts.value) > 0
+    assert int(dut.error_sticky.value) == 0
+
+
+@cocotb.test()
+async def test_poisoned_header_drains_and_recovers(dut):
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    dut.rst_n.value = 0
+    dut.infer_req_valid.value = 0
+    dut.inj_wr_en.value = 0
+    dut.inj_rd_en.value = 1
+    dut.inj_rd_burst.value = 0
+    for _ in range(5):
+        await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+    for resp in (2, 3):
+        for where in (0, 1, 2):
+            dut.inj_rd_resp.value = resp
+            dut.inj_rd_where.value = where
+            dut.infer_req_token.value = 0
+            dut.infer_req_pos.value = 0
+            dut.infer_req_valid.value = 1
+            await RisingEdge(dut.clk)
+            await FallingEdge(dut.clk)
+            dut.infer_req_valid.value = 0
+            for _ in range(500):
+                await RisingEdge(dut.clk)
+                await FallingEdge(dut.clk)
+                if int(dut.infer_resp_valid.value):
+                    break
+            else:
+                assert False, f"header error hung: resp={resp} where={where}"
+            assert int(dut.infer_resp_error.value) == 1
+            assert int(dut.infer_resp_token.value) == 0xffff
+            assert int(dut.error_sticky.value) == 1
+            assert int(dut.dbg_rd_bursts.value) == 1
+            assert int(dut.dbg_wr_bursts.value) == 0
+            assert not int(dut.busy.value)
+            assert not int(dut.rd_active.value)
+            assert not int(dut.m_axi_rvalid.value)
+
+
+@cocotb.test()
 async def test_ddr3_seq_axi_2layer_bitexact(dut):
     """
     Fast C++-backed Verilator simulation of ddr3_seq_axi (2 layers, H=576, FFN=1536,
@@ -311,6 +422,7 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         tok_in = got_tok
 
     assert int(dut.infer_resp_error.value) == 0 and int(dut.error_sticky.value) == 0, "clean run flagged error"
+    recovery_expected, _ = py_step(7, 0)
     clean_rd = int(dut.dbg_rd_bursts.value)
     clean_wr = int(dut.dbg_wr_bursts.value)
     dut._log.info(f"clean step: {clean_rd} read bursts, {clean_wr} write bursts")
@@ -374,5 +486,7 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         # recovery: next clean step finishes, no error flag, sticky stays set
         tok2, err2 = await run_step(7, 0)
         assert err2 == 0 and tok2 != 0xFFFF, f"{tag}: no recovery err={err2} tok=0x{tok2:04x}"
+        if kind == "rd" and burst == 0:
+            assert tok2 == recovery_expected, f"{tag}: recovery token {tok2} != {recovery_expected}"
         assert int(dut.error_sticky.value) == 1, f"{tag}: sticky cleared"
         dut._log.info(f"{tag}: OK")

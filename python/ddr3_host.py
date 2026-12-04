@@ -273,6 +273,8 @@ def cmd_step(ser: serial.Serial, tok_id: int, pos: int) -> tuple[int, int]:
         ser.close()
         raise RuntimeError(f"Unexpected STEP response header: {resp.hex()}")
     out_tok, hw_cycles = struct.unpack(">HI", resp[2:8])
+    if out_tok == 0xFFFF:
+        raise RuntimeError("STEP failed: device returned error sentinel 0xffff")
     return out_tok, hw_cycles
 
 

@@ -229,8 +229,10 @@ module ddr3_seq_axi_tb_wrap #(
                 if (inj_rd_en && (inj_rd_burst + 16'd1 == dbg_rd_bursts) &&
                     ((inj_rd_where == 2'd0 && rd_beat_idx == 9'd0) ||
                      (inj_rd_where == 2'd1 && rd_beat_idx == (rd_len >> 1)) ||
-                     (inj_rd_where == 2'd2 && rd_rem == 9'd1)))
+                     (inj_rd_where == 2'd2 && rd_rem == 9'd1))) begin
                     m_axi_rresp <= inj_rd_resp;
+                    if (inj_rd_burst == 16'd0) m_axi_rdata <= '0;
+                end
                 rd_addr      <= rd_addr + 28'd16;
                 rd_rem       <= rd_rem - 9'd1;
                 if (rd_rem == 9'd1) begin

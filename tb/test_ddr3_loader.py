@@ -64,6 +64,31 @@ def test_host_v2_frames():
             raise AssertionError("truncated response accepted")
 
 
+def test_host_step_sentinel():
+    spec = importlib.util.spec_from_file_location("ddr3_host", Path(__file__).resolve().parents[1] / "python/ddr3_host.py")
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+
+    class Serial:
+        def __init__(self, token):
+            self.response = struct.pack(">BBHI", host.SYNC_RESP, host.CMD_STEP, token, 123)
+        def write(self, data):
+            return len(data)
+        def read(self, n):
+            data, self.response = self.response[:n], self.response[n:]
+            return data
+        def close(self):
+            pass
+
+    assert host.cmd_step(Serial(0xfffe), 1, 0) == (0xfffe, 123)
+    try:
+        host.cmd_step(Serial(0xffff), 1, 0)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("STEP error sentinel accepted")
+
+
 def test_host_fail_closed():
     spec = importlib.util.spec_from_file_location("ddr3_host", Path(__file__).resolve().parents[1] / "python/ddr3_host.py")
     host = importlib.util.module_from_spec(spec)
