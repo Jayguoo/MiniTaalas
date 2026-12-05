@@ -114,13 +114,13 @@ module ddr3_seq_axi_tb_wrap #(
 
     // 8 MB Low Memory (524,288 x 128-bit) + 16K-word KV Space
     logic [127:0] mem_lo [0:524287];
-    logic [127:0] mem_kv [0:16383];
+    logic [127:0] mem_kv [0:262143];
     // Debug residual dump region 0x0EE0_0000..0x0EE0_FFFF (4096 x 16 B)
     logic [127:0] mem_dbg [0:4095];
 
     string hex_path;
     initial begin
-        for (int i = 0; i < 16384; i++) mem_kv[i] = 128'd0;
+        for (int i = 0; i < 262144; i++) mem_kv[i] = 128'd0;
         for (int i = 0; i < 4096; i++) mem_dbg[i] = 128'd0;
         if ($value$plusargs("DDR3_HEX=%s", hex_path)) begin
             $readmemh(hex_path, mem_lo);
@@ -134,9 +134,9 @@ module ddr3_seq_axi_tb_wrap #(
             /* verilator lint_off UNUSEDSIGNAL */
             logic [27:0] rel;
             /* verilator lint_on UNUSEDSIGNAL */
-            logic [13:0] kv_idx;
+            logic [17:0] kv_idx;
             rel      = byte_addr - 28'h0C00_0000;
-            kv_idx   = {rel[22:18], rel[12:4]};
+            kv_idx   = rel[21:4];
             read_mem = mem_kv[kv_idx];
         end else begin
             /* verilator lint_off UNUSEDSIGNAL */
@@ -155,9 +155,9 @@ module ddr3_seq_axi_tb_wrap #(
                 /* verilator lint_off UNUSEDSIGNAL */
                 logic [27:0] rel;
                 /* verilator lint_on UNUSEDSIGNAL */
-                logic [13:0] kv_idx;
+                logic [17:0] kv_idx;
                 rel           = byte_addr - 28'h0C00_0000;
-                kv_idx        = {rel[22:18], rel[12:4]};
+                kv_idx        = rel[21:4];
                 mem_kv[kv_idx] = data;
             end else begin
                 /* verilator lint_off UNUSEDSIGNAL */

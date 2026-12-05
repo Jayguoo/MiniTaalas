@@ -436,7 +436,7 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         for layer in range(NL):
             for group in range(3):
                 for is_v, ref in ((0, kv_k), (1, kv_v)):
-                    base = ((layer * 3 + group) << 10) | (is_v << 9) | (pos << 3)
+                    base = ((layer * 3 + group) << 15) | (is_v << 14) | (pos << 3)
                     words = [int(dut.mem_kv[base + i].value) for i in range(8)]
                     values = [s16((word >> (16 * j)) & 0xffff) for word in words for j in range(8)]
                     np.testing.assert_array_equal(values, ref[layer, pos, group])
@@ -483,6 +483,49 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         tok, err = await run_step(7, 0)
         assert err == 1 and tok == 0xFFFF and int(dut.error_sticky.value) == 1
         return
+
+    # Full-length context: prefill KV for positions 0..2046, step at pos 2047, check ctx and KV write bit-exact.
+    LAST = 2047
+    rng = np.random.default_rng(2047)
+    kv_k = rng.integers(-20, 21, size=(NL, 2048, 3, 64)).astype(np.int16)
+    kv_v = rng.integers(-2000, 2001, size=(NL, 2048, 3, 64)).astype(np.int16)
+    for layer in range(NL):
+        for group in range(3):
+            for is_v, arr in ((0, kv_k), (1, kv_v)):
+                raw = np.frombuffer(arr[layer, :LAST, group].astype("<i2").tobytes(), dtype="<u8").reshape(-1, 2)
+                base = ((layer * 3 + group) << 15) | (is_v << 14)
+                for i in range(len(raw)):
+                    dut.mem_kv[base + i].value = (int(raw[i, 1]) << 64) | int(raw[i, 0])
+    exp_tok, dbg = py_step(7, LAST)
+    dut._log.info(f"Running RTL step pos={LAST} (expected={exp_tok})...")
+    await FallingEdge(dut.clk)
+    dut.infer_req_token.value = 7
+    dut.infer_req_pos.value = LAST
+    dut.infer_req_valid.value = 1
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.infer_req_valid.value = 0
+    n, prev_st = 0, -1
+    while int(dut.infer_resp_valid.value) == 0:
+        await RisingEdge(dut.clk)
+        n += 1
+        assert n < 3_000_000, f"pos {LAST} timeout state={int(dut.dbg_state.value)} layer={int(dut.dbg_layer.value)}"
+        s = int(dut.dbg_state.value)
+        if prev_st == 13 and s == 8:
+            ly = int(dut.dbg_layer.value)
+            rc = np.array([s16(int(dut.dut.ctx_buf[i].value)) for i in range(H)], dtype=np.int64)
+            np.testing.assert_array_equal(rc, dbg["ctx"][ly], err_msg=f"ctx pos={LAST} L{ly}")
+        prev_st = s
+    assert int(dut.infer_resp_error.value) == 0 and int(dut.error_sticky.value) == 0, "pos 2047 flagged error"
+    assert int(dut.infer_resp_token.value) == exp_tok, f"pos {LAST}: RTL {int(dut.infer_resp_token.value)} != {exp_tok}"
+    for layer in range(NL):
+        for group in range(3):
+            for is_v, ref in ((0, kv_k), (1, kv_v)):
+                base = ((layer * 3 + group) << 15) | (is_v << 14) | (LAST << 3)
+                words = [int(dut.mem_kv[base + i].value) for i in range(8)]
+                values = [s16((word >> (16 * j)) & 0xffff) for word in words for j in range(8)]
+                np.testing.assert_array_equal(values, ref[layer, LAST, group])
+    dut._log.info(f"pos {LAST}: bit-exact (ctx both layers, KV write, token {exp_tok}) in {n} cycles")
 
     cases = []
     for resp in (2, 3):
