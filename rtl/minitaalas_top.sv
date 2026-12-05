@@ -9,8 +9,8 @@
 `timescale 1ns / 1ps
 
 module minitaalas_top #(
-    parameter int    CLK_FREQ     = 40_000_000,
-    parameter int    BAUD_RATE    = 2_000_000,
+    parameter int    CLK_FREQ     = 100_000_000,
+    parameter int    BAUD_RATE    = 3_000_000,
     parameter string WEIGHT_FILE  = "",
     parameter string TOK_EMB_FILE = "",
     parameter string POS_EMB_FILE = "",
@@ -23,7 +23,7 @@ module minitaalas_top #(
     output logic [3:0] led           // Status & heartbeat LEDs
 );
     // ------------------------------------------------------------------------
-    // 0. Clock Synthesis: 100 MHz Board Oscillator -> 40 MHz Core Clock
+    // 0. Clock Synthesis: 100 MHz Board Oscillator -> 100 MHz Core Clock
     //    (Bypassed under simulation/lint so Verilator needs no Xilinx UNISIM)
     // ------------------------------------------------------------------------
     logic core_clk;
@@ -36,7 +36,7 @@ module minitaalas_top #(
         .BANDWIDTH        ("OPTIMIZED"),
         .CLKFBOUT_MULT_F  (8.0),      // 100 MHz * 8 = 800 MHz VCO
         .CLKIN1_PERIOD    (10.0),     // 100 MHz input clock
-        .CLKOUT0_DIVIDE_F (20.0),     // 800 MHz / 20 = 40 MHz core_clk
+        .CLKOUT0_DIVIDE_F (8.0),      // 800 MHz / 8 = 100 MHz core_clk
         .DIVCLK_DIVIDE    (1)
     ) u_mmcm (
         .CLKOUT0   (mmcm_clkout0),
@@ -86,6 +86,7 @@ module minitaalas_top #(
     ) u_uart (
         .clk      (core_clk),
         .rst_n    (rst_n),
+        .baud_hz  (28'(BAUD_RATE)),
         .rx       (uart_txd_in),
         .tx       (uart_rxd_out),
         .rx_valid (rx_valid),
@@ -533,7 +534,7 @@ module minitaalas_top #(
         end
     end
 
-    assign led[0] = heartbeat[24];
+    assign led[0] = heartbeat[25];
     assign led[1] = (h_state == H_RUN);
     assign led[2] = rx_toggle;
     assign led[3] = done_toggle;

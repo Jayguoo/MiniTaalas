@@ -110,16 +110,14 @@ module layer_sequencer #(
 
     typedef enum logic [3:0] {
         ST_IDLE,
-        ST_INIT_EMB_RD,
         ST_INIT_EMB_WAIT,
-        ST_INIT_EMB_LATCH,
+        ST_INIT_EMB_STREAM,
         ST_NORM_FEED,
         ST_NORM_DRAIN,
-        ST_MATVEC_FETCH,
-        ST_MATVEC_ROM_WAIT,
+        ST_MATVEC_PRIME,
+        ST_MATVEC_FILL,
         ST_MATVEC_EXEC,
-        ST_MATVEC_WAIT,
-        ST_MATVEC_DRAIN,
+        ST_MATVEC_WAIT_LAST,
         ST_RUN_GQA,
         ST_WAIT_ARGMAX,
         ST_DONE
@@ -143,42 +141,85 @@ module layer_sequencer #(
     fsm_t state;
     op_t  cur_op;
 
-    // On-chip Activation & Residual Scratchpads
-    logic signed [15:0] resid_buf   [0:D_MODEL-1]; // INT16 residual stream
-    logic signed [7:0]  norm_buf    [0:FFN_DIM-1]; // INT8 normalized activations (up to 384)
-    logic signed [7:0]  q_buf       [0:D_MODEL-1]; // INT8 Query buffer (4x32)
-    logic signed [7:0]  k_tmp_buf   [0:63];        // INT8 Key temp buffer (2x32)
-    logic signed [7:0]  attn_out    [0:D_MODEL-1]; // INT8 GQA output buffer
-    logic signed [15:0] ffn_hid_buf [0:FFN_DIM-1]; // INT16 FFN ReLU^2 hidden buffer
+    // On-chip Activation & Residual Scratchpads (Distributed LUTRAM w/ dedicated write ports)
+    (* ram_style = "distributed" *) logic signed [15:0] resid_buf   [0:D_MODEL-1]; // INT16 residual stream
+    (* ram_style = "distributed" *) logic signed [7:0]  q_buf       [0:D_MODEL-1]; // INT8 Query buffer (4x32)
+    (* ram_style = "distributed" *) logic signed [7:0]  k_tmp_buf   [0:63];        // INT8 Key temp buffer (2x32)
+    (* ram_style = "distributed" *) logic signed [15:0] ffn_hid_buf [0:FFN_DIM-1]; // INT16 FFN ReLU^2 hidden buffer
+
+    // Banked 16-lane activation LUTRAMs for 0-mux 128-bit parallel MAC feeding
+    logic [4:0]          act_rd_beat;
+    logic signed [7:0]   norm_bank_rdata [0:15];
+    logic signed [7:0]   attn_bank_rdata [0:15];
+    logic signed [127:0] mac_act_reg;
 
     // Latched outputs from the 4 parallel MAC engines
     logic signed [23:0] mac_res_latched [0:3];
-    logic [1:0]         drain_lane;
+    logic               d0_active;
+    logic [1:0]         d0_lane;
+    logic [7:0]         d0_grp;
 
-    logic [1:0]  layer_cnt;
-    logic [7:0]  row_grp_idx;   // 0..127 (each group = 4 output rows)
-    logic [7:0]  row_grp_max;
-    logic [4:0]  beat_idx;
-    logic [4:0]  beat_max;      // 7 for 128-wide, 23 for 384-wide
-    logic [8:0]  norm_idx;
-    logic [8:0]  norm_max;
-    logic [13:0] base_w_addr;
-    logic [31:0] cycle_cnt;
+    // 3-stage pipelined MatVec post-processing drain (100 MHz timing closure)
+    logic [20:0]        scale_cfg_reg;
+    logic               d1_valid;
+    logic signed [47:0] d1_prod;
+    logic [4:0]         d1_shift;
+    op_t                d1_op;
+    logic [1:0]         d1_layer;
+    logic [9:0]         d1_row;
+
+    logic               d2_valid;
+    logic signed [7:0]  d2_sat8;
+    logic signed [15:0] d2_sat16;
+    logic signed [23:0] d2_sat24;
+    logic signed [15:0] d2_resid;
+    logic               d2_relu_clamp;
+    logic [7:0]         d2_relu_val;
+    op_t                d2_op;
+    logic [1:0]         d2_layer;
+    logic [9:0]         d2_row;
+
+    logic [1:0]         layer_cnt;
+    logic [7:0]         row_grp_idx;   // 0..127 (each group = 4 output rows)
+    logic [7:0]         row_grp_max;
+    logic [4:0]         beat_idx;
+    logic [4:0]         beat_max;      // 7 for 128-wide, 23 for 384-wide
+    logic [7:0]         fetch_grp;
+    logic [4:0]         fetch_beat;
+    logic               fetch_done;
+    logic [7:0]         drain_grp_cnt;
+    logic               last_mac_latched;
+    logic [13:0]        wrom_next_addr;
+    logic [6:0]         emb_wr_idx;
+    logic               emb_rd_done;
+    logic               emb_sum_valid;
+    logic [6:0]         emb_sum_idx;
+    logic signed [15:0] emb_sum_val;
+    logic [8:0]         norm_idx;
+    logic [8:0]         norm_max;
+    logic [31:0]        cycle_cnt;
 
     assign gqa_layer_idx = layer_cnt;
     assign gqa_cur_pos   = cur_pos;
     assign gqa_q_rd_data = q_buf[gqa_q_rd_addr];
     assign mac_wgt_bus   = wrom_dout;
+    assign mac_act_bus   = mac_act_reg;
     assign total_cycles  = cycle_cnt;
 
     // Combinational AXI4-Stream drives for cycle-exact handshakes
     assign mac_in_valid  = (state == ST_MATVEC_EXEC);
     assign mac_clear     = (beat_idx == 5'd0);
     assign mac_last      = (beat_idx == beat_max);
+    assign mac_out_ready = (state == ST_MATVEC_EXEC) || (state == ST_MATVEC_WAIT_LAST);
+
+    // Single read port on resid_buf & ffn_hid_buf feeding RMSNorm input
+    wire [6:0]           resid_raddr   = (state == ST_NORM_FEED) ? norm_idx[6:0] : d1_row[6:0];
+    wire signed [15:0]   resid_rdata   = resid_buf[resid_raddr];
+    wire signed [15:0]   ffn_hid_rdata = ffn_hid_buf[norm_idx];
+    wire signed [7:0]    k_tmp_rdata   = k_tmp_buf[d2_row[5:0]];
 
     assign norm_s_valid  = (state == ST_NORM_FEED);
-    assign norm_s_data   = (cur_op == OP_FFN_DOWN_NORM) ? ffn_hid_buf[norm_idx]
-                                                        : resid_buf[norm_idx[6:0]];
+    assign norm_s_data   = (cur_op == OP_FFN_DOWN_NORM) ? ffn_hid_rdata : resid_rdata;
 
     // Drive per-layer scale ROM address combinationally from current op & layer
     always_comb begin
@@ -196,25 +237,68 @@ module layer_sequencer #(
         endcase
     end
 
-    // Capture GQA output writes into attn_out buffer
+    // Dedicated Distributed LUTRAM single write ports (no async reset on RAM arrays)
+    wire        emb_resid_we  = (state == ST_INIT_EMB_STREAM) && emb_sum_valid;
+    wire        drain_res_we  = d2_valid && ((d2_op == OP_PROJ_O) || (d2_op == OP_FFN_DOWN));
+    wire        resid_we      = emb_resid_we || drain_res_we;
+    wire [6:0]  resid_waddr   = emb_resid_we ? emb_sum_idx : d2_row[6:0];
+
+    logic signed [15:0] d2_res_sat16;
+    always_comb begin
+        logic signed [16:0] res_sum;
+        res_sum = 17'(d2_resid) + 17'(d2_sat16);
+        d2_res_sat16 = (res_sum > 17'sd32767)  ? 16'sd32767  :
+                       (res_sum < -17'sd32768) ? -16'sd32768 : res_sum[15:0];
+    end
+
+    wire signed [15:0] resid_wdata = emb_resid_we ? emb_sum_val : d2_res_sat16;
+
+    logic [15:0] d2_relu_sq;
+    always_comb begin
+        d2_relu_sq = {8'd0, d2_relu_val} * {8'd0, d2_relu_val};
+    end
+    wire signed [15:0] ffn_hid_wdata = d2_relu_clamp ? 16'sd32767 : $signed(d2_relu_sq);
+
     always_ff @(posedge clk) begin
-        if (gqa_out_we) begin
-            attn_out[gqa_out_wr_addr] <= gqa_out_wr_data;
+        if (resid_we) begin
+            resid_buf[resid_waddr] <= resid_wdata;
+        end
+        if (d2_valid && d2_op == OP_PROJ_Q) begin
+            q_buf[d2_row[6:0]] <= d2_sat8;
+        end
+        if (d2_valid && d2_op == OP_PROJ_K) begin
+            k_tmp_buf[d2_row[5:0]] <= d2_sat8;
+        end
+        if (d2_valid && d2_op == OP_FFN_UP) begin
+            ffn_hid_buf[d2_row[8:0]] <= ffn_hid_wdata;
         end
     end
 
-    // Broadcast 16 INT8 activations to all 4 parallel MAC engines
-    always_comb begin
-        for (int i = 0; i < 16; i++) begin
-            logic [8:0] elem_idx;
-            elem_idx = ({beat_idx, 4'd0}) + 9'(i);
-            if (cur_op == OP_PROJ_O) begin
-                mac_act_bus[i*8 +: 8] = attn_out[elem_idx[6:0]];
-            end else begin
-                mac_act_bus[i*8 +: 8] = norm_buf[elem_idx];
+    wire        norm_wr_en   = (state == ST_NORM_DRAIN) && norm_m_valid && norm_m_ready;
+    wire [4:0]  norm_wr_beat = norm_idx[8:4];
+    wire [3:0]  norm_wr_lane = norm_idx[3:0];
+    wire [2:0]  attn_wr_beat = gqa_out_wr_addr[6:4];
+    wire [3:0]  attn_wr_lane = gqa_out_wr_addr[3:0];
+
+    genvar b;
+    generate
+        for (b = 0; b < 16; b++) begin : gen_act_banks
+            (* ram_style = "distributed" *) logic signed [7:0] norm_bank_mem [0:23];
+            (* ram_style = "distributed" *) logic signed [7:0] attn_bank_mem [0:7];
+
+            always_ff @(posedge clk) begin
+                if (norm_wr_en && (norm_wr_lane == 4'(b))) begin
+                    norm_bank_mem[norm_wr_beat] <= norm_m_data;
+                end
+                if (gqa_out_we && (attn_wr_lane == 4'(b))) begin
+                    attn_bank_mem[attn_wr_beat] <= gqa_out_wr_data;
+                end
             end
+
+            assign norm_bank_rdata[b] = norm_bank_mem[act_rd_beat];
+            assign attn_bank_rdata[b] = attn_bank_mem[act_rd_beat[2:0]];
         end
-    end
+    endgenerate
 
     // Compute unified 128-bit weight BRAM base address for current op & layer
     function automatic logic [13:0] get_op_base(input op_t op, input logic [1:0] lyr);
@@ -234,40 +318,70 @@ module layer_sequencer #(
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state          <= ST_IDLE;
-            cur_op         <= OP_ATTN_NORM;
-            layer_cnt      <= 2'd0;
-            row_grp_idx    <= '0;
-            row_grp_max    <= '0;
-            drain_lane     <= 2'd0;
-            beat_idx       <= '0;
-            beat_max       <= '0;
-            norm_idx       <= '0;
-            norm_max       <= '0;
-            base_w_addr    <= '0;
-            cycle_cnt      <= '0;
-            token_done     <= 1'b0;
-            out_token_id   <= '0;
-            emb_re         <= 1'b0;
-            tok_emb_addr   <= '0;
-            pos_emb_addr   <= '0;
-            wrom_en        <= 1'b0;
-            wrom_addr      <= '0;
-            mac_out_ready  <= 1'b0;
-            norm_mode_384  <= 1'b0;
-            norm_m_ready   <= 1'b0;
-            gqa_start      <= 1'b0;
-            kv_we          <= 1'b0;
-            kv_wr_layer    <= '0;
-            kv_wr_pos      <= '0;
-            kv_wr_head     <= 1'b0;
-            kv_wr_dim      <= '0;
-            kv_wr_k_data   <= '0;
-            kv_wr_v_data   <= '0;
-            argmax_s_valid <= 1'b0;
-            argmax_s_first <= 1'b0;
-            argmax_s_last  <= 1'b0;
-            argmax_s_logit <= '0;
+            state            <= ST_IDLE;
+            cur_op           <= OP_ATTN_NORM;
+            layer_cnt        <= 2'd0;
+            row_grp_idx      <= '0;
+            row_grp_max      <= '0;
+            beat_idx         <= '0;
+            beat_max         <= '0;
+            fetch_grp        <= '0;
+            fetch_beat       <= '0;
+            fetch_done       <= 1'b0;
+            drain_grp_cnt    <= '0;
+            last_mac_latched <= 1'b0;
+            wrom_next_addr   <= '0;
+            act_rd_beat      <= 5'd0;
+            mac_act_reg      <= '0;
+            emb_wr_idx       <= '0;
+            emb_rd_done      <= 1'b0;
+            emb_sum_valid    <= 1'b0;
+            emb_sum_idx      <= '0;
+            emb_sum_val      <= '0;
+            norm_idx         <= '0;
+            norm_max         <= '0;
+            cycle_cnt        <= '0;
+            token_done       <= 1'b0;
+            out_token_id     <= '0;
+            emb_re           <= 1'b0;
+            tok_emb_addr     <= '0;
+            pos_emb_addr     <= '0;
+            wrom_en          <= 1'b0;
+            wrom_addr        <= '0;
+            norm_mode_384    <= 1'b0;
+            norm_m_ready     <= 1'b0;
+            gqa_start        <= 1'b0;
+            kv_we            <= 1'b0;
+            kv_wr_layer      <= '0;
+            kv_wr_pos        <= '0;
+            kv_wr_head       <= 1'b0;
+            kv_wr_dim        <= '0;
+            kv_wr_k_data     <= '0;
+            kv_wr_v_data     <= '0;
+            argmax_s_valid   <= 1'b0;
+            argmax_s_first   <= 1'b0;
+            argmax_s_last    <= 1'b0;
+            argmax_s_logit   <= '0;
+            scale_cfg_reg    <= '0;
+            d0_active        <= 1'b0;
+            d0_lane          <= 2'd0;
+            d0_grp           <= '0;
+            d1_valid         <= 1'b0;
+            d1_prod          <= '0;
+            d1_shift         <= '0;
+            d1_op            <= OP_ATTN_NORM;
+            d1_layer         <= 2'd0;
+            d1_row           <= '0;
+            d2_valid         <= 1'b0;
+            d2_sat8          <= '0;
+            d2_sat16         <= '0;
+            d2_sat24         <= '0;
+            d2_resid         <= '0;
+            d2_relu_clamp    <= 1'b0;
+            d2_relu_val      <= '0;
+            d2_op            <= OP_ATTN_NORM;
+            d2_layer         <= 2'd0;
+            d2_row           <= '0;
             for (int e = 0; e < 4; e++) begin
                 mac_res_latched[e] <= '0;
             end
@@ -284,41 +398,133 @@ module layer_sequencer #(
                 cycle_cnt <= cycle_cnt + 32'd1;
             end
 
+            // Background 3-stage MatVec post-processing drain pipeline
+            // Captures 4 MAC outputs when ready and drains 1 neuron/cycle across D1->D2->D3.
+            if (mac_out_valid && mac_out_ready) begin
+                mac_res_latched[0] <= mac_out_data[23:0];
+                mac_res_latched[1] <= mac_out_data[47:24];
+                mac_res_latched[2] <= mac_out_data[71:48];
+                mac_res_latched[3] <= mac_out_data[95:72];
+                d0_active          <= 1'b1;
+                d0_lane            <= 2'd0;
+                d0_grp             <= drain_grp_cnt;
+                if (drain_grp_cnt == row_grp_max) begin
+                    last_mac_latched <= 1'b1;
+                end else begin
+                    drain_grp_cnt <= drain_grp_cnt + 8'd1;
+                end
+            end else if (d0_active) begin
+                if (d0_lane == 2'd3) begin
+                    d0_active <= 1'b0;
+                end else begin
+                    d0_lane <= d0_lane + 2'd1;
+                end
+            end
+
+            // Stage D1: DSP48E1 multiply (raw_acc * cur_scale)
+            d1_valid <= d0_active;
+            if (d0_active) begin
+                d1_prod  <= 48'(mac_res_latched[d0_lane]) * $signed({32'd0, scale_cfg_reg[15:0]});
+                d1_shift <= scale_cfg_reg[20:16];
+                d1_op    <= cur_op;
+                d1_layer <= layer_cnt;
+                d1_row   <= {d0_grp, d0_lane};
+            end
+
+            // Stage D2: Arithmetic right-shift, INT8/16/24 saturation, ReLU^2 pre-clamp & resid read
+            d2_valid <= d1_valid;
+            if (d1_valid) begin
+                logic signed [47:0] scaled_full;
+                scaled_full = d1_prod >>> d1_shift;
+
+                d2_sat8  <= (scaled_full > 48'sd127)      ? 8'sd127      :
+                            (scaled_full < -48'sd127)     ? -8'sd127     : scaled_full[7:0];
+                d2_sat16 <= (scaled_full > 48'sd32767)    ? 16'sd32767   :
+                            (scaled_full < -48'sd32768)   ? -16'sd32768  : scaled_full[15:0];
+                d2_sat24 <= (scaled_full > 48'sd8388607)  ? 24'sd8388607 :
+                            (scaled_full < -48'sd8388608) ? -24'sd8388608 : scaled_full[23:0];
+
+                d2_resid      <= resid_rdata;
+                d2_relu_clamp <= (scaled_full >= 48'sd182);
+                d2_relu_val   <= (scaled_full <= 48'sd0 || scaled_full >= 48'sd182)
+                                 ? 8'd0 : scaled_full[7:0];
+                d2_op         <= d1_op;
+                d2_layer      <= d1_layer;
+                d2_row        <= d1_row;
+            end
+
+            // Stage D3: Registered LUTRAM writeback handled above + KV-cache & Argmax strobes
+            if (d2_valid) begin
+                case (d2_op)
+                    OP_PROJ_V: begin
+                        kv_we        <= 1'b1;
+                        kv_wr_layer  <= d2_layer;
+                        kv_wr_pos    <= cur_pos;
+                        kv_wr_head   <= d2_row[5];
+                        kv_wr_dim    <= d2_row[4:0];
+                        kv_wr_k_data <= k_tmp_rdata;
+                        kv_wr_v_data <= d2_sat8;
+                    end
+                    OP_LM_HEAD: begin
+                        argmax_s_valid <= 1'b1;
+                        argmax_s_first <= (d2_row == 10'd0);
+                        argmax_s_last  <= (d2_row == 10'(VOCAB_SIZE - 1));
+                        argmax_s_logit <= d2_sat24;
+                    end
+                    default: ;
+                endcase
+            end
+
             case (state)
                 ST_IDLE: begin
                     if (start_token) begin
-                        cycle_cnt <= 32'd0;
-                        layer_cnt <= 2'd0;
-                        norm_idx  <= 9'd0;
-                        state     <= ST_INIT_EMB_RD;
+                        cycle_cnt     <= 32'd0;
+                        layer_cnt     <= 2'd0;
+                        emb_re        <= 1'b1;
+                        tok_emb_addr  <= {in_token_id, 7'd0};
+                        pos_emb_addr  <= {cur_pos, 7'd0};
+                        norm_idx      <= 9'd1;
+                        emb_wr_idx    <= 7'd0;
+                        emb_rd_done   <= 1'b0;
+                        emb_sum_valid <= 1'b0;
+                        state         <= ST_INIT_EMB_WAIT;
                     end
                 end
 
-                // Cycle 1: Register synchronous BRAM addresses & enable for embeddings
-                ST_INIT_EMB_RD: begin
-                    emb_re       <= 1'b1;
-                    tok_emb_addr <= {in_token_id, norm_idx[6:0]};
-                    pos_emb_addr <= {cur_pos, norm_idx[6:0]};
-                    state        <= ST_INIT_EMB_WAIT;
-                end
-
-                // Cycle 2: Embedding BRAMs sample emb_re/addr and update dout on this posedge
+                // Cycle 1: Embedding BRAMs sample addr 0 while we issue addr 1
                 ST_INIT_EMB_WAIT: begin
-                    state <= ST_INIT_EMB_LATCH;
+                    emb_re       <= 1'b1;
+                    tok_emb_addr <= {in_token_id, 7'd1};
+                    pos_emb_addr <= {cur_pos, 7'd1};
+                    norm_idx     <= 9'd2;
+                    state        <= ST_INIT_EMB_STREAM;
                 end
 
-                // Cycle 3: Latch valid tok_emb_dout + pos_emb_dout into INT16 residual stream
-                ST_INIT_EMB_LATCH: begin
-                    resid_buf[norm_idx[6:0]] <= 16'(tok_emb_dout) + 16'(pos_emb_dout);
-                    if (norm_idx == 9'd127) begin
+                // Stream 128 embedding sums across registered adder -> resid_buf LUTRAM
+                ST_INIT_EMB_STREAM: begin
+                    if (!emb_rd_done) begin
+                        emb_sum_valid <= 1'b1;
+                        emb_sum_idx   <= emb_wr_idx;
+                        emb_sum_val   <= 16'(tok_emb_dout) + 16'(pos_emb_dout);
+                        if (emb_wr_idx <= 7'd125) begin
+                            emb_re       <= 1'b1;
+                            tok_emb_addr <= {in_token_id, norm_idx[6:0]};
+                            pos_emb_addr <= {cur_pos, norm_idx[6:0]};
+                            norm_idx     <= norm_idx + 9'd1;
+                        end
+
+                        if (emb_wr_idx == 7'd127) begin
+                            emb_rd_done <= 1'b1;
+                        end else begin
+                            emb_wr_idx <= emb_wr_idx + 7'd1;
+                        end
+                    end else begin
+                        emb_sum_valid <= 1'b0;
                         cur_op        <= OP_ATTN_NORM;
                         norm_idx      <= 9'd0;
                         norm_max      <= 9'd127;
                         norm_mode_384 <= 1'b0;
                         state         <= ST_NORM_FEED;
-                    end else begin
-                        norm_idx <= norm_idx + 9'd1;
-                        state    <= ST_INIT_EMB_RD;
                     end
                 end
 
@@ -335,232 +541,205 @@ module layer_sequencer #(
                     end
                 end
 
-                // Drain quantized INT8 vector from rmsnorm_quant into norm_buf
+                // Drain quantized INT8 vector from rmsnorm_quant into banked norm LUTRAMs
                 ST_NORM_DRAIN: begin
                     if (norm_m_valid && norm_m_ready) begin
-                        norm_buf[norm_idx] <= norm_m_data;
                         if (norm_m_last) begin
-                            norm_m_ready <= 1'b0;
-                            row_grp_idx  <= 8'd0;
-                            beat_idx     <= 5'd0;
+                            norm_m_ready     <= 1'b0;
+                            row_grp_idx      <= 8'd0;
+                            beat_idx         <= 5'd0;
+                            act_rd_beat      <= 5'd0;
+                            fetch_grp        <= 8'd0;
+                            fetch_beat       <= 5'd0;
+                            fetch_done       <= 1'b0;
+                            drain_grp_cnt    <= 8'd0;
+                            last_mac_latched <= 1'b0;
 
                             case (cur_op)
                                 OP_ATTN_NORM: begin
-                                    cur_op      <= OP_PROJ_Q;
-                                    row_grp_max <= 8'd31;  // 128 / 4 - 1
-                                    beat_max    <= 5'd7;
-                                    base_w_addr <= get_op_base(OP_PROJ_Q, layer_cnt);
+                                    cur_op         <= OP_PROJ_Q;
+                                    row_grp_max    <= 8'd31;  // 128 / 4 - 1
+                                    beat_max       <= 5'd7;
+                                    wrom_next_addr <= get_op_base(OP_PROJ_Q, layer_cnt);
                                 end
                                 OP_FFN_NORM: begin
-                                    cur_op      <= OP_FFN_UP;
-                                    row_grp_max <= 8'd95;  // 384 / 4 - 1
-                                    beat_max    <= 5'd7;
-                                    base_w_addr <= get_op_base(OP_FFN_UP, layer_cnt);
+                                    cur_op         <= OP_FFN_UP;
+                                    row_grp_max    <= 8'd95;  // 384 / 4 - 1
+                                    beat_max       <= 5'd7;
+                                    wrom_next_addr <= get_op_base(OP_FFN_UP, layer_cnt);
                                 end
                                 OP_FFN_DOWN_NORM: begin
-                                    cur_op      <= OP_FFN_DOWN;
-                                    row_grp_max <= 8'd31;  // 128 / 4 - 1
-                                    beat_max    <= 5'd23;  // 384 / 16 - 1
-                                    base_w_addr <= get_op_base(OP_FFN_DOWN, layer_cnt);
+                                    cur_op         <= OP_FFN_DOWN;
+                                    row_grp_max    <= 8'd31;  // 128 / 4 - 1
+                                    beat_max       <= 5'd23;  // 384 / 16 - 1
+                                    wrom_next_addr <= get_op_base(OP_FFN_DOWN, layer_cnt);
                                 end
                                 OP_FINAL_NORM: begin
-                                    cur_op      <= OP_LM_HEAD;
-                                    row_grp_max <= 8'(VOCAB_SIZE / 4 - 1);
-                                    beat_max    <= 5'd7;
-                                    base_w_addr <= OFF_LM_HEAD;
+                                    cur_op         <= OP_LM_HEAD;
+                                    row_grp_max    <= 8'(VOCAB_SIZE / 4 - 1);
+                                    beat_max       <= 5'd7;
+                                    wrom_next_addr <= OFF_LM_HEAD;
                                 end
                                 default: begin
-                                    cur_op      <= OP_PROJ_Q;
-                                    row_grp_max <= 8'd31;
-                                    beat_max    <= 5'd7;
-                                    base_w_addr <= get_op_base(OP_PROJ_Q, layer_cnt);
+                                    cur_op         <= OP_PROJ_Q;
+                                    row_grp_max    <= 8'd31;
+                                    beat_max       <= 5'd7;
+                                    wrom_next_addr <= get_op_base(OP_PROJ_Q, layer_cnt);
                                 end
                             endcase
-                            state <= ST_MATVEC_FETCH;
+                            state <= ST_MATVEC_PRIME;
                         end else begin
                             norm_idx <= norm_idx + 9'd1;
                         end
                     end
                 end
 
-                // Cycle 1: Register 128-bit weight BRAM address & enable
-                ST_MATVEC_FETCH: begin
-                    wrom_en   <= 1'b1;
-                    wrom_addr <= base_w_addr + (14'(row_grp_idx) * (14'(beat_max) + 14'd1)) + 14'(beat_idx);
-                    state     <= ST_MATVEC_ROM_WAIT;
+                // Cycle 0: Issue beat 0 weight BRAM address & point act LUTRAMs to beat 0
+                ST_MATVEC_PRIME: begin
+                    wrom_en        <= 1'b1;
+                    wrom_addr      <= wrom_next_addr;
+                    wrom_next_addr <= wrom_next_addr + 14'd1;
+                    fetch_beat     <= 5'd1;
+                    act_rd_beat    <= 5'd0;
+                    state          <= ST_MATVEC_FILL;
                 end
 
-                // Cycle 2: Unified weight BRAM samples wrom_en/wrom_addr and updates wrom_dout
-                ST_MATVEC_ROM_WAIT: begin
-                    state <= ST_MATVEC_EXEC;
+                // Cycle 1: Latch beat 0 activations in mac_act_reg in lockstep w/ weight BRAM
+                ST_MATVEC_FILL: begin
+                    wrom_en        <= 1'b1;
+                    wrom_addr      <= wrom_next_addr;
+                    wrom_next_addr <= wrom_next_addr + 14'd1;
+                    fetch_beat     <= 5'd2;
+                    act_rd_beat    <= 5'd1;
+                    for (int i = 0; i < 16; i++) begin
+                        mac_act_reg[i*8 +: 8] <= (cur_op == OP_PROJ_O) ? attn_bank_rdata[i] : norm_bank_rdata[i];
+                    end
+                    state          <= ST_MATVEC_EXEC;
                 end
 
-                // Cycle 3: Drive aligned (act[beat_idx], wgt[beat_idx]) into all 4 parallel MACs
+                // Stream 1 beat/cycle continuously across all row groups of cur_op
                 ST_MATVEC_EXEC: begin
+                    scale_cfg_reg <= scale_cfg;
                     if (mac_in_ready) begin
-                        if (beat_idx == beat_max) begin
-                            mac_out_ready <= 1'b1;
-                            state         <= ST_MATVEC_WAIT;
-                        end else begin
-                            beat_idx <= beat_idx + 5'd1;
-                            state    <= ST_MATVEC_FETCH;
+                        for (int i = 0; i < 16; i++) begin
+                            mac_act_reg[i*8 +: 8] <= (cur_op == OP_PROJ_O) ? attn_bank_rdata[i] : norm_bank_rdata[i];
                         end
-                    end
-                end
+                        act_rd_beat <= (act_rd_beat == beat_max) ? 5'd0 : (act_rd_beat + 5'd1);
 
-                // Latch all 4 parallel dot-product results once pipeline finishes
-                ST_MATVEC_WAIT: begin
-                    if (mac_out_valid && mac_out_ready) begin
-                        mac_res_latched[0] <= mac_out_data[23:0];
-                        mac_res_latched[1] <= mac_out_data[47:24];
-                        mac_res_latched[2] <= mac_out_data[71:48];
-                        mac_res_latched[3] <= mac_out_data[95:72];
-                        mac_out_ready      <= 1'b0;
-                        drain_lane         <= 2'd0;
-                        state              <= ST_MATVEC_DRAIN;
-                    end
-                end
-
-                // Apply per-layer Q0.16 scale + shift and write back 4 neurons sequentially
-                ST_MATVEC_DRAIN: begin
-                    logic [9:0]         full_row;
-                    logic signed [23:0] raw_acc;
-                    logic [15:0]        cur_scale;
-                    logic [4:0]         cur_shift;
-                    logic signed [47:0] scaled_full;
-                    logic signed [7:0]  sat8;
-                    logic signed [15:0] sat16;
-                    logic signed [23:0] sat24;
-
-                    full_row    = {row_grp_idx, drain_lane};
-                    raw_acc     = mac_res_latched[drain_lane];
-                    cur_scale   = scale_cfg[15:0];
-                    cur_shift   = scale_cfg[20:16];
-                    scaled_full = (48'(raw_acc) * $signed({32'd0, cur_scale})) >>> cur_shift;
-
-                    sat8  = (scaled_full > 48'sd127)      ? 8'sd127      :
-                            (scaled_full < -48'sd127)     ? -8'sd127     : scaled_full[7:0];
-                    sat16 = (scaled_full > 48'sd32767)    ? 16'sd32767   :
-                            (scaled_full < -48'sd32768)   ? -16'sd32768  : scaled_full[15:0];
-                    sat24 = (scaled_full > 48'sd8388607)  ? 24'sd8388607 :
-                            (scaled_full < -48'sd8388608) ? -24'sd8388608 : scaled_full[23:0];
-
-                    case (cur_op)
-                        OP_PROJ_Q: q_buf[full_row[6:0]] <= sat8;
-                        OP_PROJ_K: k_tmp_buf[full_row[5:0]] <= sat8;
-                        OP_PROJ_V: begin
-                            kv_we        <= 1'b1;
-                            kv_wr_layer  <= layer_cnt;
-                            kv_wr_pos    <= cur_pos;
-                            kv_wr_head   <= full_row[5];
-                            kv_wr_dim    <= full_row[4:0];
-                            kv_wr_k_data <= k_tmp_buf[full_row[5:0]];
-                            kv_wr_v_data <= sat8;
-                        end
-                        OP_PROJ_O, OP_FFN_DOWN: begin
-                            logic signed [16:0] res_sum;
-                            res_sum = 17'(resid_buf[full_row[6:0]]) + 17'(sat16);
-                            resid_buf[full_row[6:0]] <= (res_sum > 17'sd32767)  ? 16'sd32767  :
-                                                        (res_sum < -17'sd32768) ? -16'sd32768 : res_sum[15:0];
-                        end
-                        OP_FFN_UP: begin
-                            if (scaled_full <= 48'sd0) begin
-                                ffn_hid_buf[full_row[8:0]] <= 16'sd0;
+                        if (!fetch_done) begin
+                            wrom_en        <= 1'b1;
+                            wrom_addr      <= wrom_next_addr;
+                            wrom_next_addr <= wrom_next_addr + 14'd1;
+                            if (fetch_beat == beat_max) begin
+                                if (fetch_grp == row_grp_max) begin
+                                    fetch_done <= 1'b1;
+                                end else begin
+                                    fetch_beat <= 5'd0;
+                                    fetch_grp  <= fetch_grp + 8'd1;
+                                end
                             end else begin
-                                logic signed [31:0] sq;
-                                sq = 32'(sat16) * 32'(sat16);
-                                ffn_hid_buf[full_row[8:0]] <= (sq > 32'sd32767) ? 16'sd32767 : sq[15:0];
+                                fetch_beat <= fetch_beat + 5'd1;
                             end
                         end
-                        OP_LM_HEAD: begin
-                            argmax_s_valid <= 1'b1;
-                            argmax_s_first <= (full_row == 10'd0);
-                            argmax_s_last  <= (full_row == 10'(VOCAB_SIZE - 1));
-                            argmax_s_logit <= sat24;
+
+                        if (beat_idx == beat_max) begin
+                            if (row_grp_idx == row_grp_max) begin
+                                state <= ST_MATVEC_WAIT_LAST;
+                            end else begin
+                                beat_idx    <= 5'd0;
+                                row_grp_idx <= row_grp_idx + 8'd1;
+                            end
+                        end else begin
+                            beat_idx <= beat_idx + 5'd1;
                         end
-                        default: ;
-                    endcase
+                    end
+                end
 
-                    if (drain_lane == 2'd3) begin
-                        drain_lane <= 2'd0;
-                        if (row_grp_idx == row_grp_max) begin
-                            row_grp_idx <= 8'd0;
-                            beat_idx    <= 5'd0;
+                // Wait for final MAC result & 3-stage drain pipeline (and any final kv_we) to finish
+                ST_MATVEC_WAIT_LAST: begin
+                    if (last_mac_latched && !d0_active && !d1_valid && !d2_valid && !kv_we) begin
+                        row_grp_idx      <= 8'd0;
+                        beat_idx         <= 5'd0;
+                        act_rd_beat      <= 5'd0;
+                        fetch_grp        <= 8'd0;
+                        fetch_beat       <= 5'd0;
+                        fetch_done       <= 1'b0;
+                        drain_grp_cnt    <= 8'd0;
+                        last_mac_latched <= 1'b0;
 
-                            case (cur_op)
-                                OP_PROJ_Q: begin
-                                    cur_op      <= OP_PROJ_K;
-                                    row_grp_max <= 8'd15; // 64 / 4 - 1
-                                    beat_max    <= 5'd7;
-                                    base_w_addr <= get_op_base(OP_PROJ_K, layer_cnt);
-                                    state       <= ST_MATVEC_FETCH;
-                                end
-                                OP_PROJ_K: begin
-                                    cur_op      <= OP_PROJ_V;
-                                    row_grp_max <= 8'd15;
-                                    beat_max    <= 5'd7;
-                                    base_w_addr <= get_op_base(OP_PROJ_V, layer_cnt);
-                                    state       <= ST_MATVEC_FETCH;
-                                end
-                                OP_PROJ_V: begin
-                                    cur_op    <= OP_GQA;
-                                    gqa_start <= 1'b1;
-                                    state     <= ST_RUN_GQA;
-                                end
-                                OP_PROJ_O: begin
-                                    cur_op        <= OP_FFN_NORM;
+                        case (cur_op)
+                            OP_PROJ_Q: begin
+                                cur_op         <= OP_PROJ_K;
+                                row_grp_max    <= 8'd15; // 64 / 4 - 1
+                                beat_max       <= 5'd7;
+                                wrom_next_addr <= get_op_base(OP_PROJ_K, layer_cnt);
+                                state          <= ST_MATVEC_PRIME;
+                            end
+                            OP_PROJ_K: begin
+                                cur_op         <= OP_PROJ_V;
+                                row_grp_max    <= 8'd15;
+                                beat_max       <= 5'd7;
+                                wrom_next_addr <= get_op_base(OP_PROJ_V, layer_cnt);
+                                state          <= ST_MATVEC_PRIME;
+                            end
+                            OP_PROJ_V: begin
+                                cur_op    <= OP_GQA;
+                                gqa_start <= 1'b1;
+                                state     <= ST_RUN_GQA;
+                            end
+                            OP_PROJ_O: begin
+                                cur_op        <= OP_FFN_NORM;
+                                norm_idx      <= 9'd0;
+                                norm_max      <= 9'd127;
+                                norm_mode_384 <= 1'b0;
+                                state         <= ST_NORM_FEED;
+                            end
+                            OP_FFN_UP: begin
+                                cur_op        <= OP_FFN_DOWN_NORM;
+                                norm_idx      <= 9'd0;
+                                norm_max      <= 9'd383;
+                                norm_mode_384 <= 1'b1;
+                                state         <= ST_NORM_FEED;
+                            end
+                            OP_FFN_DOWN: begin
+                                if (layer_cnt == 2'(N_LAYERS - 1)) begin
+                                    cur_op        <= OP_FINAL_NORM;
+                                    norm_idx      <= 9'd0;
+                                    norm_max      <= 9'd127;
+                                    norm_mode_384 <= 1'b0;
+                                    state         <= ST_NORM_FEED;
+                                end else begin
+                                    layer_cnt     <= layer_cnt + 2'd1;
+                                    cur_op        <= OP_ATTN_NORM;
                                     norm_idx      <= 9'd0;
                                     norm_max      <= 9'd127;
                                     norm_mode_384 <= 1'b0;
                                     state         <= ST_NORM_FEED;
                                 end
-                                OP_FFN_UP: begin
-                                    cur_op        <= OP_FFN_DOWN_NORM;
-                                    norm_idx      <= 9'd0;
-                                    norm_max      <= 9'd383;
-                                    norm_mode_384 <= 1'b1;
-                                    state         <= ST_NORM_FEED;
-                                end
-                                OP_FFN_DOWN: begin
-                                    if (layer_cnt == 2'(N_LAYERS - 1)) begin
-                                        cur_op        <= OP_FINAL_NORM;
-                                        norm_idx      <= 9'd0;
-                                        norm_max      <= 9'd127;
-                                        norm_mode_384 <= 1'b0;
-                                        state         <= ST_NORM_FEED;
-                                    end else begin
-                                        layer_cnt     <= layer_cnt + 2'd1;
-                                        cur_op        <= OP_ATTN_NORM;
-                                        norm_idx      <= 9'd0;
-                                        norm_max      <= 9'd127;
-                                        norm_mode_384 <= 1'b0;
-                                        state         <= ST_NORM_FEED;
-                                    end
-                                end
-                                OP_LM_HEAD: begin
-                                    state <= ST_WAIT_ARGMAX;
-                                end
-                                default: state <= ST_IDLE;
-                            endcase
-                        end else begin
-                            row_grp_idx <= row_grp_idx + 8'd1;
-                            beat_idx    <= 5'd0;
-                            state       <= ST_MATVEC_FETCH;
-                        end
-                    end else begin
-                        drain_lane <= drain_lane + 2'd1;
+                            end
+                            OP_LM_HEAD: begin
+                                state <= ST_WAIT_ARGMAX;
+                            end
+                            default: state <= ST_IDLE;
+                        endcase
                     end
                 end
 
                 ST_RUN_GQA: begin
                     if (gqa_done) begin
-                        cur_op      <= OP_PROJ_O;
-                        row_grp_idx <= 8'd0;
-                        row_grp_max <= 8'd31;
-                        beat_idx    <= 5'd0;
-                        beat_max    <= 5'd7;
-                        base_w_addr <= get_op_base(OP_PROJ_O, layer_cnt);
-                        state       <= ST_MATVEC_FETCH;
+                        cur_op           <= OP_PROJ_O;
+                        row_grp_idx      <= 8'd0;
+                        row_grp_max      <= 8'd31;
+                        beat_idx         <= 5'd0;
+                        act_rd_beat      <= 5'd0;
+                        beat_max         <= 5'd7;
+                        fetch_grp        <= 8'd0;
+                        fetch_beat       <= 5'd0;
+                        fetch_done       <= 1'b0;
+                        drain_grp_cnt    <= 8'd0;
+                        last_mac_latched <= 1'b0;
+                        wrom_next_addr   <= get_op_base(OP_PROJ_O, layer_cnt);
+                        state            <= ST_MATVEC_PRIME;
                     end
                 end
 
