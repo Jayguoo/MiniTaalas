@@ -519,7 +519,7 @@ if __name__ == "__main__":
     parser.add_argument("--out-dir", default="rtl_weights")
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--tokens", type=int, default=16)
-    parser.add_argument("--lm-bits", type=int, default=8, choices=(4, 8))
+    parser.add_argument("--lm-bits", type=int, default=4, choices=(4, 8))
     parser.add_argument("--w-bits", type=int, default=8, choices=(4, 8))
     args = parser.parse_args()
     if args.eval:
