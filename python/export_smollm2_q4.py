@@ -77,6 +77,18 @@ def quantize_matrix_g32(w: torch.Tensor, bits: int = 4) -> Tuple[bytes, float]:
     qmax = 7.0 if bits == 4 else 127.0
     g_absmax = w_grp.abs().amax(dim=-1)
     s_w = g_absmax / qmax
+    if bits == 4:
+        # Per-group MSE-optimal clipping (format unchanged: only the scale value differs).
+        best_err = torch.full_like(s_w, float("inf"))
+        best_s = s_w.clone()
+        for c in torch.linspace(0.55, 1.0, 19):
+            s_c = s_w * c
+            s_c_safe = torch.where(s_c > 0, s_c, torch.ones_like(s_c)).unsqueeze(-1)
+            err = ((w_grp - torch.round(w_grp / s_c_safe).clamp(-qmax, qmax) * s_c_safe) ** 2).sum(-1)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_s = torch.where(better, s_c, best_s)
+        s_w = best_s
     s_w_max = max(float(s_w.max().item()), 1e-8)
     w_base = s_w_max / 4095.0
 
