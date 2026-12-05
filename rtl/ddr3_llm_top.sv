@@ -14,7 +14,6 @@
 
 module ddr3_llm_top #(
     parameter bit DBG_DUMP  = 1'b0,
-    parameter bit DBG_PROBE = 1'b0,
     parameter int DBG_LAYER = 0
 ) (
     input  logic        clk,          // 100 MHz E3 oscillator -> MIG sys_clk_i
@@ -312,7 +311,7 @@ module ddr3_llm_top #(
     logic [127:0] seq_wdata;
     logic [15:0]  seq_wstrb;
 
-    ddr3_seq_axi #(.DBG_DUMP(DBG_DUMP), .DBG_PROBE(DBG_PROBE), .DBG_LAYER(DBG_LAYER)) u_seq (
+    ddr3_seq_axi #(.DBG_DUMP(DBG_DUMP), .DBG_LAYER(DBG_LAYER)) u_seq (
         .clk               (ui_clk),
         .rst_n             (rst_n),
         .infer_req_valid   (infer_req_valid),

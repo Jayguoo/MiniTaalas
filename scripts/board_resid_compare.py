@@ -30,9 +30,6 @@ with np.load(f"build/ref_kv_tok{tok}.npz") as ref:
             print(f"{name}: max|diff|={int(np.max(np.abs(diff)))} "
                   f"first={first_idx} mismatches={mismatches.size}")
             if key == "ctx":
-                names = "score_max sb_rd_cap p1_d_cap inv_lo qk_sc_written nm_prob vacc0_hi cfg_pos".split()
-                for hd in range(3):
-                    print(f"  probe h{hd}:", dict(zip(names, got[hd * 8:hd * 8 + 8].tolist())))
                 for hd in range(9):
                     s = slice(hd * 64, hd * 64 + 64)
                     print(f"  head {hd}: mism={np.count_nonzero(diff[s])} max={int(np.max(np.abs(diff[s])))} "

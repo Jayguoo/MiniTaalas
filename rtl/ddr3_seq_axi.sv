@@ -22,7 +22,6 @@ module ddr3_seq_axi #(
     // Debug: dump context and residuals (576 x int32 LE) of layer DBG_LAYER to DDR
     // (0x0EE0_0000) and after FFN (0x0EE0_1000). Default OFF: logic is constant-folded away.
     parameter bit         DBG_DUMP  = 1'b0,
-    parameter bit         DBG_PROBE = 1'b0,
     parameter int         DBG_LAYER = 0
 ) (
     input  logic        clk,
@@ -382,7 +381,7 @@ module ddr3_seq_axi #(
     assign gqa_bid       = m_axi_bid;
     assign gqa_bresp     = m_axi_bresp;
 
-    ddr3_gqa_axi #(.KV_BASE(KV_BASE), .DBG_PROBE(DBG_PROBE)) u_gqa (
+    ddr3_gqa_axi #(.KV_BASE(KV_BASE)) u_gqa (
         .clk           (clk),
         .rst_n         (rst_n),
         .start         (gqa_start),

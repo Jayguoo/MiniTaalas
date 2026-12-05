@@ -20,8 +20,7 @@ module ddr3_gqa_axi #(
     parameter int N_KV_HEADS      = 3,
     parameter int HEAD_DIM        = 64,
     parameter int MAX_SEQ_LEN     = 2048,
-    parameter logic [27:0] KV_BASE = 28'h0C00_0000,
-    parameter bit DBG_PROBE = 1'b0
+    parameter logic [27:0] KV_BASE = 28'h0C00_0000
 ) (
 /* verilator lint_on UNUSEDPARAM */
     input  logic               clk,
@@ -198,7 +197,6 @@ module ddr3_gqa_axi #(
     logic        sm_p2_valid;
     logic [10:0] sm_p2_pos;
     logic [15:0] ex0, ex1, ex2;
-    logic [15:0] dbg_sb0, dbg_sb1, dbg_sb2, dbg_d0, dbg_d1, dbg_d2, dbg_sc0, dbg_sc1, dbg_sc2;
     logic [10:0] emit_idx;
 
     wire [6:0] slot_idx = ({2'd0, cfg_layer} * 7'd3) + {5'd0, kv_head};
@@ -361,18 +359,6 @@ module ddr3_gqa_axi #(
             qk_fin_write <= 1'b0;
             fin0_valid   <= 1'b0;
             sp0_valid    <= 1'b0;
-
-            if (DBG_PROBE && kv_head == 2'd0) begin
-                if (state == ST_SOFTMAX_EXP && sm_rd_valid && sm_rd_pos == 11'd0) begin
-                    dbg_sb0 <= sb0_rd; dbg_sb1 <= sb1_rd; dbg_sb2 <= sb2_rd;
-                end
-                if (state == ST_SOFTMAX_EXP && sm_p1_valid && sm_p1_pos == 11'd0) begin
-                    dbg_d0 <= p1_d0; dbg_d1 <= p1_d1; dbg_d2 <= p1_d2;
-                end
-                if (qk_fin_write && qk_fin_pos == 11'd0) begin
-                    dbg_sc0 <= qk_sc0; dbg_sc1 <= qk_sc1; dbg_sc2 <= qk_sc2;
-                end
-            end
 
             // ----------------------------------------------------------------
             // Stage 2 of shared 24-DSP stream pipeline (QK accumulation & V accumulation)
@@ -830,19 +816,6 @@ module ddr3_gqa_axi #(
                         out_we    <= 1'b1;
                         out_waddr <= base_out + emit_idx[9:0];
                         out_wdata <= sat_i16_40((raw_v >= 0) ? ((raw_v + 40'sd32768) >>> 16) : ((raw_v + 40'sd32767) >>> 16));
-                        if (DBG_PROBE && kv_head == 2'd0 && emit_idx < 11'd24) begin
-                            // debug: [h*8+0]=score_max [1,2]=sum_w lo/hi [3,4]=inv_sum lo/bit16 [5]=nm_prob [6]=v_acc[0] bits[31:16] [7]=cfg_pos
-                            case (emit_idx[2:0])
-                                3'd0: out_wdata <= (emit_idx[4:3] == 2'd0) ? 16'(score_max0) : (emit_idx[4:3] == 2'd1) ? 16'(score_max1) : 16'(score_max2);
-                                3'd1: out_wdata <= (emit_idx[4:3] == 2'd0) ? dbg_sb0 : (emit_idx[4:3] == 2'd1) ? dbg_sb1 : dbg_sb2;
-                                3'd2: out_wdata <= (emit_idx[4:3] == 2'd0) ? dbg_d0 : (emit_idx[4:3] == 2'd1) ? dbg_d1 : dbg_d2;
-                                3'd3: out_wdata <= (emit_idx[4:3] == 2'd0) ? sum_w0[15:0] : (emit_idx[4:3] == 2'd1) ? sum_w1[15:0] : sum_w2[15:0];
-                                3'd4: out_wdata <= (emit_idx[4:3] == 2'd0) ? dbg_sc0 : (emit_idx[4:3] == 2'd1) ? dbg_sc1 : dbg_sc2;
-                                3'd5: out_wdata <= (emit_idx[4:3] == 2'd0) ? nm_prob0 : (emit_idx[4:3] == 2'd1) ? nm_prob1 : nm_prob2;
-                                3'd6: out_wdata <= (emit_idx[4:3] == 2'd0) ? v_acc0[0][31:16] : (emit_idx[4:3] == 2'd1) ? v_acc1[0][31:16] : v_acc2[0][31:16];
-                                default: out_wdata <= {5'd0, cfg_pos};
-                            endcase
-                        end
 
                         if (emit_idx == 11'd191) begin
                             if (kv_head == 2'd2) begin

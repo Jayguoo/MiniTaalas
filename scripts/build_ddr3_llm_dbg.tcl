@@ -34,7 +34,7 @@ read_verilog -sv [list \
 
 read_xdc constraints/arty_a7_100t_ddr3.xdc
 
-synth_design -top $top_module -part $part_name -generic DBG_DUMP=1 -generic DBG_PROBE=1 -generic DBG_LAYER=0
+synth_design -top $top_module -part $part_name -generic DBG_DUMP=1 -generic DBG_LAYER=0
 write_checkpoint -force "${build_dir}/post_synth.dcp"
 
 opt_design
