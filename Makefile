@@ -105,6 +105,21 @@ sim-ddr3-llm:
 		VERILOG_SOURCES="$(PWD)/rtl/ddr3_axi_dma.sv $(PWD)/rtl/ddr3_q4_mac32.sv $(PWD)/rtl/ddr3_rmsnorm.sv $(PWD)/rtl/ddr3_rope.sv $(PWD)/rtl/ddr3_silu_mul.sv $(PWD)/rtl/ddr3_gqa_axi.sv $(PWD)/rtl/argmax_unit.sv $(PWD)/rtl/ddr3_seq_axi.sv $(PWD)/tb/ddr3_seq_axi_tb_wrap.sv" \
 		EXTRA_ARGS="-Wall -GNUM_LAYERS=2 -GVOCAB_SIZE=576"
 
+.PHONY: sim-debug-residual-writer
+sim-debug-residual-writer:
+	verilator --binary --timing -Wno-fatal --top-module test_debug_residual_writer \
+		--Mdir sim_build/debug_residual_writer \
+		rtl/ddr3_axi_dma.sv rtl/ddr3_q4_mac32.sv rtl/ddr3_rmsnorm.sv rtl/ddr3_rope.sv \
+		rtl/ddr3_silu_mul.sv rtl/ddr3_gqa_axi.sv rtl/argmax_unit.sv rtl/ddr3_seq_axi.sv \
+		tb/test_debug_residual_writer.sv
+	./sim_build/debug_residual_writer/Vtest_debug_residual_writer
+
+sim-ddr3-llm-dbg:
+	DBG_DUMP=1 $(MAKE) TOPLEVEL=ddr3_seq_axi_tb_wrap MODULE=test_ddr3_llm \
+		VERILOG_SOURCES="$(PWD)/rtl/ddr3_axi_dma.sv $(PWD)/rtl/ddr3_q4_mac32.sv $(PWD)/rtl/ddr3_rmsnorm.sv $(PWD)/rtl/ddr3_rope.sv $(PWD)/rtl/ddr3_silu_mul.sv $(PWD)/rtl/ddr3_gqa_axi.sv $(PWD)/rtl/argmax_unit.sv $(PWD)/rtl/ddr3_seq_axi.sv $(PWD)/tb/ddr3_seq_axi_tb_wrap.sv" \
+		EXTRA_ARGS="-Wall -GNUM_LAYERS=2 -GVOCAB_SIZE=576 -GDBG_DUMP=1 -GDBG_LAYER=0" \
+		SIM_BUILD=sim_build_dbg
+
 mig-ip:
 	vivado -mode batch -source scripts/build_mig_ip.tcl
 

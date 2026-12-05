@@ -20,7 +20,8 @@ module ddr3_gqa_axi #(
     parameter int N_KV_HEADS      = 3,
     parameter int HEAD_DIM        = 64,
     parameter int MAX_SEQ_LEN     = 2048,
-    parameter logic [27:0] KV_BASE = 28'h0C00_0000
+    parameter logic [27:0] KV_BASE = 28'h0C00_0000,
+    parameter bit DBG_PROBE = 1'b0
 ) (
 /* verilator lint_on UNUSEDPARAM */
     input  logic               clk,
@@ -146,12 +147,9 @@ module ddr3_gqa_axi #(
     (* ram_style = "block" *) logic [15:0] score_bram2 [0:MAX_SEQ_LEN-1];
 
     // 256-entry U0.16 exp(-x) LUT for x in [0, 8.0), step = 1/32
+    localparam logic [15:0] EXP_TBL [0:255] = '{16'd65535, 16'd63519, 16'd61564, 16'd59670, 16'd57834, 16'd56055, 16'd54330, 16'd52659, 16'd51039, 16'd49468, 16'd47946, 16'd46471, 16'd45042, 16'd43656, 16'd42313, 16'd41011, 16'd39749, 16'd38526, 16'd37341, 16'd36192, 16'd35078, 16'd33999, 16'd32953, 16'd31939, 16'd30957, 16'd30004, 16'd29081, 16'd28186, 16'd27319, 16'd26479, 16'd25664, 16'd24874, 16'd24109, 16'd23367, 16'd22648, 16'd21951, 16'd21276, 16'd20622, 16'd19987, 16'd19372, 16'd18776, 16'd18198, 16'd17639, 16'd17096, 16'd16570, 16'd16060, 16'd15566, 16'd15087, 16'd14623, 16'd14173, 16'd13737, 16'd13314, 16'd12905, 16'd12508, 16'd12123, 16'd11750, 16'd11388, 16'd11038, 16'd10698, 16'd10369, 16'd10050, 16'd9741, 16'd9441, 16'd9151, 16'd8869, 16'd8596, 16'd8332, 16'd8075, 16'd7827, 16'd7586, 16'd7353, 16'd7127, 16'd6907, 16'd6695, 16'd6489, 16'd6289, 16'd6096, 16'd5908, 16'd5726, 16'd5550, 16'd5379, 16'd5214, 16'd5054, 16'd4898, 16'd4747, 16'd4601, 16'd4460, 16'd4323, 16'd4190, 16'd4061, 16'd3936, 16'd3815, 16'd3697, 16'd3583, 16'd3473, 16'd3366, 16'd3263, 16'd3162, 16'd3065, 16'd2971, 16'd2879, 16'd2791, 16'd2705, 16'd2622, 16'd2541, 16'd2463, 16'd2387, 16'd2314, 16'd2242, 16'd2173, 16'd2107, 16'd2042, 16'd1979, 16'd1918, 16'd1859, 16'd1802, 16'd1746, 16'd1693, 16'd1641, 16'd1590, 16'd1541, 16'd1494, 16'd1448, 16'd1403, 16'd1360, 16'd1318, 16'd1278, 16'd1238, 16'd1200, 16'd1163, 16'd1128, 16'd1093, 16'd1059, 16'd1027, 16'd995, 16'd964, 16'd935, 16'd906, 16'd878, 16'd851, 16'd825, 16'd800, 16'd775, 16'd751, 16'd728, 16'd706, 16'd684, 16'd663, 16'd642, 16'd623, 16'd604, 16'd585, 16'd567, 16'd550, 16'd533, 16'd516, 16'd500, 16'd485, 16'd470, 16'd456, 16'd442, 16'd428, 16'd415, 16'd402, 16'd390, 16'd378, 16'd366, 16'd355, 16'd344, 16'd333, 16'd323, 16'd313, 16'd303, 16'd294, 16'd285, 16'd276, 16'd268, 16'd260, 16'd252, 16'd244, 16'd236, 16'd229, 16'd222, 16'd215, 16'd209, 16'd202, 16'd196, 16'd190, 16'd184, 16'd178, 16'd173, 16'd168, 16'd162, 16'd157, 16'd153, 16'd148, 16'd143, 16'd139, 16'd135, 16'd131, 16'd127, 16'd123, 16'd119, 16'd115, 16'd112, 16'd108, 16'd105, 16'd102, 16'd99, 16'd95, 16'd93, 16'd90, 16'd87, 16'd84, 16'd82, 16'd79, 16'd77, 16'd74, 16'd72, 16'd70, 16'd68, 16'd66, 16'd64, 16'd62, 16'd60, 16'd58, 16'd56, 16'd54, 16'd53, 16'd51, 16'd50, 16'd48, 16'd47, 16'd45, 16'd44, 16'd42, 16'd41, 16'd40, 16'd39, 16'd37, 16'd36, 16'd35, 16'd34, 16'd33, 16'd32, 16'd31, 16'd30, 16'd29, 16'd28, 16'd27, 16'd27, 16'd26, 16'd25, 16'd24, 16'd23, 16'd23};
     logic [15:0] exp_rom [0:255];
-    initial begin
-        for (int k = 0; k < 256; k++) begin
-            exp_rom[k] = 16'($rtoi(65535.0 * $exp(-real'(k) / 32.0) + 0.5));
-        end
-    end
+    assign exp_rom = EXP_TBL;
 
     // Shared 24 x (16s * 17s) DSP multiply-accumulate lane (8 lanes x 3 Q heads)
     logic [10:0] stream_pos;
@@ -197,6 +195,10 @@ module ddr3_gqa_axi #(
 
     // Value stream weight prefetch (prob read at beat == 0 of each pos)
     logic [15:0] val_w0, val_w1, val_w2;
+    logic        sm_p2_valid;
+    logic [10:0] sm_p2_pos;
+    logic [15:0] ex0, ex1, ex2;
+    logic [15:0] dbg_sb0, dbg_sb1, dbg_sb2, dbg_d0, dbg_d1, dbg_d2, dbg_sc0, dbg_sc1, dbg_sc2;
     logic [10:0] emit_idx;
 
     wire [6:0] slot_idx = ({2'd0, cfg_layer} * 7'd3) + {5'd0, kv_head};
@@ -229,20 +231,11 @@ module ddr3_gqa_axi #(
     end
 
     // Helper: Q7.8 exp(-diff) via linear-interpolated 256-entry LUT
+    // Single-expression form: no locals, so Vivado cannot share state between the 3 head call sites.
     function automatic logic [15:0] eval_exp_q16(input logic [15:0] diff);
-        if (diff >= 16'd2048) begin
-            eval_exp_q16 = 16'd0;
-        end else begin
-            logic [7:0]  ei;
-            logic [2:0]  ef;
-            logic [15:0] e0, e1;
-            ei = diff[10:3];
-            ef = diff[2:0];
-            e0 = exp_rom[ei];
-            e1 = (ei == 8'd255) ? 16'd0 : exp_rom[ei + 8'd1];
-            // e1 <= e0 since exp(-x) is monotonically decreasing
-            eval_exp_q16 = e0 - 16'(({3'd0, e0 - e1} * {16'd0, ef}) >> 3);
-        end
+        eval_exp_q16 = (diff >= 16'd2048) ? 16'd0 :
+            exp_rom[diff[10:3]] - 16'(({3'd0, exp_rom[diff[10:3]] - ((diff[10:3] == 8'd255) ? 16'd0 : exp_rom[diff[10:3] + 8'd1])}
+                                       * {16'd0, diff[2:0]}) >> 3);
     endfunction
 
     // Helper: Q7.8 sat clamp for score dot >>> 11
@@ -276,12 +269,12 @@ module ddr3_gqa_axi #(
             score_wdata0 = qk_sc0;
             score_wdata1 = qk_sc1;
             score_wdata2 = qk_sc2;
-        end else if ((state == ST_SOFTMAX_EXP) && sm_p1_valid) begin
+        end else if ((state == ST_SOFTMAX_EXP) && sm_p2_valid) begin
             score_we     = 1'b1;
-            score_waddr  = sm_p1_pos;
-            score_wdata0 = eval_exp_q16(p1_d0);
-            score_wdata1 = eval_exp_q16(p1_d1);
-            score_wdata2 = eval_exp_q16(p1_d2);
+            score_waddr  = sm_p2_pos;
+            score_wdata0 = ex0;
+            score_wdata1 = ex1;
+            score_wdata2 = ex2;
         end else if ((state == ST_SOFTMAX_NORM) && nm_p1_valid) begin
             score_we     = 1'b1;
             score_waddr  = nm_p1_pos;
@@ -340,6 +333,7 @@ module ddr3_gqa_axi #(
             sm_pos <= '0; sm_rd_valid <= 1'b0; sm_p1_valid <= 1'b0;
             sm_rd_pos <= '0; sm_p1_pos <= '0;
             p1_d0 <= '0; p1_d1 <= '0; p1_d2 <= '0;
+            sm_p2_valid <= 1'b0; sm_p2_pos <= '0; ex0 <= '0; ex1 <= '0; ex2 <= '0;
             sum_w0 <= '0; sum_w1 <= '0; sum_w2 <= '0;
 
             div_head <= '0; div_cnt <= '0; div_rem <= '0; div_quot <= '0; div_den <= '0;
@@ -367,6 +361,18 @@ module ddr3_gqa_axi #(
             qk_fin_write <= 1'b0;
             fin0_valid   <= 1'b0;
             sp0_valid    <= 1'b0;
+
+            if (DBG_PROBE && kv_head == 2'd0) begin
+                if (state == ST_SOFTMAX_EXP && sm_rd_valid && sm_rd_pos == 11'd0) begin
+                    dbg_sb0 <= sb0_rd; dbg_sb1 <= sb1_rd; dbg_sb2 <= sb2_rd;
+                end
+                if (state == ST_SOFTMAX_EXP && sm_p1_valid && sm_p1_pos == 11'd0) begin
+                    dbg_d0 <= p1_d0; dbg_d1 <= p1_d1; dbg_d2 <= p1_d2;
+                end
+                if (qk_fin_write && qk_fin_pos == 11'd0) begin
+                    dbg_sc0 <= qk_sc0; dbg_sc1 <= qk_sc1; dbg_sc2 <= qk_sc2;
+                end
+            end
 
             // ----------------------------------------------------------------
             // Stage 2 of shared 24-DSP stream pipeline (QK accumulation & V accumulation)
@@ -610,6 +616,7 @@ module ddr3_gqa_axi #(
                                 sm_pos      <= 11'd0;
                                 sm_rd_valid <= 1'b0;
                                 sm_p1_valid <= 1'b0;
+                                sm_p2_valid <= 1'b0;
                                 sum_w0      <= 32'd0;
                                 sum_w1      <= 32'd0;
                                 sum_w2      <= 32'd0;
@@ -643,15 +650,24 @@ module ddr3_gqa_axi #(
                             p1_d2 <= 16'(score_max2 - sb2_rd);
                         end
 
+                        sm_p2_valid <= sm_p1_valid;
+                        sm_p2_pos   <= sm_p1_pos;
                         if (sm_p1_valid) begin
-                            sum_w0 <= sum_w0 + {16'd0, eval_exp_q16(p1_d0)};
-                            sum_w1 <= sum_w1 + {16'd0, eval_exp_q16(p1_d1)};
-                            sum_w2 <= sum_w2 + {16'd0, eval_exp_q16(p1_d2)};
-                            if (sm_p1_pos == cfg_pos) begin
+                            ex0 <= eval_exp_q16(p1_d0);
+                            ex1 <= eval_exp_q16(p1_d1);
+                            ex2 <= eval_exp_q16(p1_d2);
+                        end
+
+                        if (sm_p2_valid) begin
+                            sum_w0 <= sum_w0 + {16'd0, ex0};
+                            sum_w1 <= sum_w1 + {16'd0, ex1};
+                            sum_w2 <= sum_w2 + {16'd0, ex2};
+                            if (sm_p2_pos == cfg_pos) begin
                                 logic [31:0] w0_tot;
-                                w0_tot   = sum_w0 + {16'd0, eval_exp_q16(p1_d0)};
+                                w0_tot   = sum_w0 + {16'd0, ex0};
                                 sm_rd_valid <= 1'b0;
                                 sm_p1_valid <= 1'b0;
+                                sm_p2_valid <= 1'b0;
                                 div_head <= 2'd0;
                                 div_cnt  <= 6'd0;
                                 div_rem  <= 32'd0;
@@ -814,6 +830,19 @@ module ddr3_gqa_axi #(
                         out_we    <= 1'b1;
                         out_waddr <= base_out + emit_idx[9:0];
                         out_wdata <= sat_i16_40((raw_v >= 0) ? ((raw_v + 40'sd32768) >>> 16) : ((raw_v + 40'sd32767) >>> 16));
+                        if (DBG_PROBE && kv_head == 2'd0 && emit_idx < 11'd24) begin
+                            // debug: [h*8+0]=score_max [1,2]=sum_w lo/hi [3,4]=inv_sum lo/bit16 [5]=nm_prob [6]=v_acc[0] bits[31:16] [7]=cfg_pos
+                            case (emit_idx[2:0])
+                                3'd0: out_wdata <= (emit_idx[4:3] == 2'd0) ? 16'(score_max0) : (emit_idx[4:3] == 2'd1) ? 16'(score_max1) : 16'(score_max2);
+                                3'd1: out_wdata <= (emit_idx[4:3] == 2'd0) ? dbg_sb0 : (emit_idx[4:3] == 2'd1) ? dbg_sb1 : dbg_sb2;
+                                3'd2: out_wdata <= (emit_idx[4:3] == 2'd0) ? dbg_d0 : (emit_idx[4:3] == 2'd1) ? dbg_d1 : dbg_d2;
+                                3'd3: out_wdata <= (emit_idx[4:3] == 2'd0) ? sum_w0[15:0] : (emit_idx[4:3] == 2'd1) ? sum_w1[15:0] : sum_w2[15:0];
+                                3'd4: out_wdata <= (emit_idx[4:3] == 2'd0) ? dbg_sc0 : (emit_idx[4:3] == 2'd1) ? dbg_sc1 : dbg_sc2;
+                                3'd5: out_wdata <= (emit_idx[4:3] == 2'd0) ? nm_prob0 : (emit_idx[4:3] == 2'd1) ? nm_prob1 : nm_prob2;
+                                3'd6: out_wdata <= (emit_idx[4:3] == 2'd0) ? v_acc0[0][31:16] : (emit_idx[4:3] == 2'd1) ? v_acc1[0][31:16] : v_acc2[0][31:16];
+                                default: out_wdata <= {5'd0, cfg_pos};
+                            endcase
+                        end
 
                         if (emit_idx == 11'd191) begin
                             if (kv_head == 2'd2) begin

@@ -2,7 +2,7 @@
 
 Usage: python python/ref_step_dump.py [--toks 504 1500] [--pos 0] [--w-bits 4] [--lm-bits 8]
 Writes build/ref_kv_tok<TOK>.npz with kv_k[30,3,64], kv_v[30,3,64] (int16, K post-RoPE, V raw),
-x_res[30,576] (int64, residual after each layer), emb[576], token.
+x_att[30,576] and x_res[30,576] (int64, residual after attention and FFN), emb[576], token.
 Embedding = RTL's: Q8-dequantised LM row (see tb/test_ddr3_llm.py decode_embed_q12).
 """
 import argparse
@@ -77,6 +77,8 @@ def main():
         float_emb = np.round(emb_wt[tok_id].numpy() * 4096.0).astype(np.int64)
         print(f"  tok {tok_id}: max|rtl_emb - float_emb*4096| = {int(np.max(np.abs(emb - float_emb)))}")
         xs = []
+        x_att = []
+        contexts = []
         for l in range(NUM_LAYERS):
             lw = layer_w[l]
             q_x, m_x = hw_rmsnorm_i32(x_res, lw["gn1"])
@@ -104,8 +106,10 @@ def main():
                 wsum = max(1, int(np.sum(w)))
                 probs = np.minimum(65535, (w * ((65535 << 16) // wsum)) >> 16)
                 ctx[h] = np.clip(sym_round_rshift(probs @ vh, 16), -32767, 32767).astype(np.int16)
+            contexts.append(ctx.reshape(-1).copy())
             q_ctx, m_ctx = hw_quant_any(ctx.reshape(-1))
             x_res = x_res + run_gemv_hw(lw["o"][0], q_ctx, lw["o"][1], lw["o"][2], m_ctx, 12, 8)
+            x_att.append(x_res.copy())
             q_h2, m_h2 = hw_rmsnorm_i32(x_res, lw["gn2"])
             gv = np.clip(run_gemv_hw(lw["g"][0], q_h2, lw["g"][1], lw["g"][2], m_h2, 8, 12), -32767, 32767).astype(np.int64)
             uv = np.clip(run_gemv_hw(lw["u"][0], q_h2, lw["u"][1], lw["u"][2], m_h2, 8, 12), -32767, 32767).astype(np.int64)
@@ -123,15 +127,15 @@ def main():
             xs.append(x_res.copy())
         q_fin, m_fin = hw_rmsnorm_i32(x_res, final_gam)
         logits = run_gemv_hw(lm_dev, q_fin, lm_wm, lm_wr, m_fin, 8, 12)
-        return int(np.argmax(logits)), np.array(xs), emb
+        return int(np.argmax(logits)), np.array(xs), np.array(x_att), emb, np.array(contexts)
 
     Path(a.out_dir).mkdir(exist_ok=True)
     for tok in a.toks:
         kv_k = np.zeros((NUM_LAYERS, a.pos + 1, NUM_KV_HEADS, HEAD_DIM), dtype=np.int16)
         kv_v = np.zeros_like(kv_k)
-        t, xs, emb = step(tok, a.pos, kv_k, kv_v)
+        t, xs, x_att, emb, contexts = step(tok, a.pos, kv_k, kv_v)
         print(f"REF tok={tok} pos={a.pos} -> token {t}")
-        np.savez(Path(a.out_dir) / f"ref_kv_tok{tok}.npz", token=t, kv_k=kv_k[:, a.pos], kv_v=kv_v[:, a.pos], x_res=xs, emb=emb)
+        np.savez(Path(a.out_dir) / f"ref_kv_tok{tok}.npz", token=t, kv_k=kv_k[:, a.pos], kv_v=kv_v[:, a.pos], x_res=xs, x_att=x_att, emb=emb, ctx=contexts)
 
 
 if __name__ == "__main__":

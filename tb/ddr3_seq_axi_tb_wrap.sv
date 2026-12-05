@@ -11,7 +11,9 @@
 
 module ddr3_seq_axi_tb_wrap #(
     parameter int NUM_LAYERS = 2,
-    parameter int VOCAB_SIZE = 576
+    parameter int VOCAB_SIZE = 576,
+    parameter bit DBG_DUMP   = 1'b0,
+    parameter int DBG_LAYER  = 0
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -53,7 +55,9 @@ module ddr3_seq_axi_tb_wrap #(
 
     ddr3_seq_axi #(
         .NUM_LAYERS (NUM_LAYERS),
-        .VOCAB_SIZE (VOCAB_SIZE)
+        .VOCAB_SIZE (VOCAB_SIZE),
+        .DBG_DUMP   (DBG_DUMP),
+        .DBG_LAYER  (DBG_LAYER)
     ) dut (
         .clk               (clk),
         .rst_n             (rst_n),
@@ -111,17 +115,22 @@ module ddr3_seq_axi_tb_wrap #(
     // 8 MB Low Memory (524,288 x 128-bit) + 16K-word KV Space
     logic [127:0] mem_lo [0:524287];
     logic [127:0] mem_kv [0:16383];
+    // Debug residual dump region 0x0EE0_0000..0x0EE0_FFFF (4096 x 16 B)
+    logic [127:0] mem_dbg [0:4095];
 
     string hex_path;
     initial begin
         for (int i = 0; i < 16384; i++) mem_kv[i] = 128'd0;
+        for (int i = 0; i < 4096; i++) mem_dbg[i] = 128'd0;
         if ($value$plusargs("DDR3_HEX=%s", hex_path)) begin
             $readmemh(hex_path, mem_lo);
         end
     end
 
     function automatic logic [127:0] read_mem(input logic [27:0] byte_addr);
-        if (byte_addr >= 28'h0C00_0000) begin
+        if (byte_addr[27:16] == 12'hEE0) begin
+            read_mem = mem_dbg[byte_addr[15:4]];
+        end else if (byte_addr >= 28'h0C00_0000) begin
             /* verilator lint_off UNUSEDSIGNAL */
             logic [27:0] rel;
             /* verilator lint_on UNUSEDSIGNAL */
@@ -140,7 +149,9 @@ module ddr3_seq_axi_tb_wrap #(
 
     task automatic write_mem(input logic [27:0] byte_addr, input logic [127:0] data, input logic [15:0] wstrb);
         if (wstrb == 16'hFFFF) begin
-            if (byte_addr >= 28'h0C00_0000) begin
+            if (byte_addr[27:16] == 12'hEE0) begin
+                mem_dbg[byte_addr[15:4]] = data;
+            end else if (byte_addr >= 28'h0C00_0000) begin
                 /* verilator lint_off UNUSEDSIGNAL */
                 logic [27:0] rel;
                 /* verilator lint_on UNUSEDSIGNAL */

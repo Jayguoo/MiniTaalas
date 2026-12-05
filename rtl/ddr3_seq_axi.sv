@@ -18,7 +18,12 @@ module ddr3_seq_axi #(
     parameter int NUM_LAYERS  = 30,
     parameter int VOCAB_SIZE  = 49152,
     parameter logic [27:0] HDR_BASE = 28'h0000_0000,
-    parameter logic [27:0] KV_BASE  = 28'h0C00_0000
+    parameter logic [27:0] KV_BASE  = 28'h0C00_0000,
+    // Debug: dump context and residuals (576 x int32 LE) of layer DBG_LAYER to DDR
+    // (0x0EE0_0000) and after FFN (0x0EE0_1000). Default OFF: logic is constant-folded away.
+    parameter bit         DBG_DUMP  = 1'b0,
+    parameter bit         DBG_PROBE = 1'b0,
+    parameter int         DBG_LAYER = 0
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -332,7 +337,52 @@ module ddr3_seq_axi #(
     logic [9:0]  gqa_out_waddr;
     logic signed [15:0] gqa_out_wdata;
 
-    ddr3_gqa_axi #(.KV_BASE(KV_BASE)) u_gqa (
+    // AXI write channel: u_gqa normally; debug dump sub-FSM while dbg_active
+    logic [3:0]   gqa_awid;
+    logic [27:0]  gqa_awaddr;
+    logic [7:0]   gqa_awlen;
+    logic [2:0]   gqa_awsize;
+    logic [1:0]   gqa_awburst;
+    logic [0:0]   gqa_awlock;
+    logic [3:0]   gqa_awcache, gqa_awqos;
+    logic [2:0]   gqa_awprot;
+    logic         gqa_awvalid, gqa_awready, gqa_wlast, gqa_wvalid, gqa_wready, gqa_bvalid, gqa_bready;
+    logic [127:0] gqa_wdata;
+    logic [15:0]  gqa_wstrb;
+    logic [3:0]   gqa_bid;
+    logic [1:0]   gqa_bresp;
+
+    logic         dbg_active, dbg_done_o, dbg_done_d, dbg_done_ctx, dbg_ctx;
+    logic [2:0]   dbg_ph;
+    logic [7:0]   dbg_beat;
+    logic [1:0]   dbg_sub;
+    logic [127:0] dbg_word;
+    logic         dbg_awvalid, dbg_wvalid, dbg_bready;
+    logic [27:0]  dbg_awaddr;
+    wire          dbg_en = DBG_DUMP && dbg_active;
+
+    assign m_axi_awid    = dbg_en ? 4'd0      : gqa_awid;
+    assign m_axi_awaddr  = dbg_en ? dbg_awaddr : gqa_awaddr;
+    assign m_axi_awlen   = dbg_en ? 8'd0      : gqa_awlen;
+    assign m_axi_awsize  = dbg_en ? 3'b100    : gqa_awsize;
+    assign m_axi_awburst = dbg_en ? 2'b01     : gqa_awburst;
+    assign m_axi_awlock  = dbg_en ? 1'b0      : gqa_awlock;
+    assign m_axi_awcache = dbg_en ? 4'b0011   : gqa_awcache;
+    assign m_axi_awprot  = dbg_en ? 3'b000    : gqa_awprot;
+    assign m_axi_awqos   = dbg_en ? 4'b0000   : gqa_awqos;
+    assign m_axi_awvalid = dbg_en ? dbg_awvalid : gqa_awvalid;
+    assign m_axi_wdata   = dbg_en ? dbg_word  : gqa_wdata;
+    assign m_axi_wstrb   = dbg_en ? 16'hFFFF  : gqa_wstrb;
+    assign m_axi_wlast   = dbg_en ? 1'b1      : gqa_wlast;
+    assign m_axi_wvalid  = dbg_en ? dbg_wvalid : gqa_wvalid;
+    assign m_axi_bready  = dbg_en ? dbg_bready : gqa_bready;
+    assign gqa_awready   = m_axi_awready && !dbg_en;
+    assign gqa_wready    = m_axi_wready  && !dbg_en;
+    assign gqa_bvalid    = m_axi_bvalid  && !dbg_en;
+    assign gqa_bid       = m_axi_bid;
+    assign gqa_bresp     = m_axi_bresp;
+
+    ddr3_gqa_axi #(.KV_BASE(KV_BASE), .DBG_PROBE(DBG_PROBE)) u_gqa (
         .clk           (clk),
         .rst_n         (rst_n),
         .start         (gqa_start),
@@ -358,26 +408,26 @@ module ddr3_seq_axi #(
         .s_beat_ready  (gqa_beat_ready),
         .s_beat_data   (dma_beat_data),
         .s_beat_last   (dma_beat_last),
-        .m_axi_awid    (m_axi_awid),
-        .m_axi_awaddr  (m_axi_awaddr),
-        .m_axi_awlen   (m_axi_awlen),
-        .m_axi_awsize  (m_axi_awsize),
-        .m_axi_awburst (m_axi_awburst),
-        .m_axi_awlock  (m_axi_awlock),
-        .m_axi_awcache (m_axi_awcache),
-        .m_axi_awprot  (m_axi_awprot),
-        .m_axi_awqos   (m_axi_awqos),
-        .m_axi_awvalid (m_axi_awvalid),
-        .m_axi_awready (m_axi_awready),
-        .m_axi_wdata   (m_axi_wdata),
-        .m_axi_wstrb   (m_axi_wstrb),
-        .m_axi_wlast   (m_axi_wlast),
-        .m_axi_wvalid  (m_axi_wvalid),
-        .m_axi_wready  (m_axi_wready),
-        .m_axi_bid     (m_axi_bid),
-        .m_axi_bresp   (m_axi_bresp),
-        .m_axi_bvalid  (m_axi_bvalid),
-        .m_axi_bready  (m_axi_bready),
+        .m_axi_awid    (gqa_awid),
+        .m_axi_awaddr  (gqa_awaddr),
+        .m_axi_awlen   (gqa_awlen),
+        .m_axi_awsize  (gqa_awsize),
+        .m_axi_awburst (gqa_awburst),
+        .m_axi_awlock  (gqa_awlock),
+        .m_axi_awcache (gqa_awcache),
+        .m_axi_awprot  (gqa_awprot),
+        .m_axi_awqos   (gqa_awqos),
+        .m_axi_awvalid (gqa_awvalid),
+        .m_axi_awready (gqa_awready),
+        .m_axi_wdata   (gqa_wdata),
+        .m_axi_wstrb   (gqa_wstrb),
+        .m_axi_wlast   (gqa_wlast),
+        .m_axi_wvalid  (gqa_wvalid),
+        .m_axi_wready  (gqa_wready),
+        .m_axi_bid     (gqa_bid),
+        .m_axi_bresp   (gqa_bresp),
+        .m_axi_bvalid  (gqa_bvalid),
+        .m_axi_bready  (gqa_bready),
         .out_we        (gqa_out_we),
         .out_waddr     (gqa_out_waddr),
         .out_wdata     (gqa_out_wdata)
@@ -732,6 +782,9 @@ module ddr3_seq_axi #(
             gam_unpack_active <= 1'b0; gam_hold_beat <= '0; gam_sub_idx <= '0; gam_wr_idx <= '0;
             gemv_dma_done <= 1'b0; gemv_mac_started <= 1'b0;
             arg_done_seen <= 1'b0; arg_tok_latch <= '0;
+            dbg_active <= 1'b0; dbg_done_o <= 1'b0; dbg_done_d <= 1'b0; dbg_done_ctx <= 1'b0; dbg_ctx <= 1'b0; dbg_ph <= '0;
+            dbg_beat <= '0; dbg_sub <= '0; dbg_word <= '0;
+            dbg_awvalid <= 1'b0; dbg_wvalid <= 1'b0; dbg_bready <= 1'b0; dbg_awaddr <= '0;
         end else begin
             infer_resp_valid <= 1'b0;
             dma_start_seq    <= 1'b0;
@@ -807,6 +860,54 @@ module ddr3_seq_axi #(
                 else gam_sub_idx <= gam_sub_idx + 3'd1;
             end
 
+            // Debug dump owns feed_idx while GEMV or GQA is paused; both RAM reads are synchronous.
+            if (DBG_DUMP && dbg_active) begin
+                case (dbg_ph)
+                    3'd0: begin // issue read of word beat*4+sub
+                        feed_idx <= {dbg_beat, dbg_sub};
+                        dbg_ph   <= 3'd1;
+                    end
+                    3'd1: dbg_ph <= 3'd2; // res_ram_q captures res_buf[feed_idx]
+                    3'd2: begin
+                        dbg_word[dbg_sub*32 +: 32] <= dbg_ctx ? {{16{ctx_ram_q[15]}}, ctx_ram_q} : res_ram_q;
+                        dbg_sub <= dbg_sub + 2'd1;
+                        if (dbg_sub == 2'd3) begin
+                            dbg_awvalid <= 1'b1;
+                            dbg_wvalid  <= 1'b1;
+                            dbg_ph      <= 3'd3;
+                        end else begin
+                            dbg_ph <= 3'd0;
+                        end
+                    end
+                    3'd3: begin
+                        if (dbg_awvalid && m_axi_awready) dbg_awvalid <= 1'b0;
+                        if (dbg_wvalid  && m_axi_wready)  dbg_wvalid  <= 1'b0;
+                        if ((!dbg_awvalid || m_axi_awready) && (!dbg_wvalid || m_axi_wready)) begin
+                            dbg_bready <= 1'b1;
+                            dbg_ph     <= 3'd4;
+                        end
+                    end
+                    default: begin
+                        if (m_axi_bvalid) begin
+                            dbg_bready <= 1'b0;
+                            if (m_axi_bresp != 2'b00) begin
+                                step_err     <= 1'b1;
+                                error_sticky <= 1'b1;
+                            end
+                            dbg_awaddr <= dbg_awaddr + 28'd16;
+                            dbg_beat   <= dbg_beat + 8'd1;
+                            if (dbg_beat == 8'd143) begin
+                                dbg_active <= 1'b0;
+                                if (dbg_ctx)                dbg_done_ctx <= 1'b1;
+                                else if (cur_dest == DEST_O_RES) dbg_done_o <= 1'b1;
+                                else                        dbg_done_d <= 1'b1;
+                            end
+                            dbg_ph <= 3'd0;
+                        end
+                    end
+                endcase
+            end
+
             case (state)
                 ST_IDLE: begin
                     if (infer_req_valid) begin
@@ -814,6 +915,9 @@ module ddr3_seq_axi #(
                         req_pos_reg   <= infer_req_pos[10:0];
                         cycle_cnt     <= 32'd0;
                         step_err      <= 1'b0;
+                        dbg_done_o    <= 1'b0;
+                        dbg_done_d    <= 1'b0;
+                        dbg_done_ctx  <= 1'b0;
                         if (int'(infer_req_token) >= VOCAB_SIZE || infer_req_pos >= 16'd2048) begin
                             infer_resp_valid  <= 1'b1;
                             infer_resp_error  <= 1'b1;
@@ -1056,8 +1160,17 @@ module ddr3_seq_axi #(
                 ST_GEMV_RUN: begin
                     if (dma_done) gemv_dma_done <= 1'b1;
                     if (mac_busy) gemv_mac_started <= 1'b1;
-                    if ((gemv_dma_done || dma_done) && gemv_mac_started && !mac_busy && !ps0_valid && !ps1_valid && !psr_valid && !ps2_valid && ((cur_dest != DEST_GATE) || !sw_busy)) begin
-                        case (cur_dest)
+                    if ((gemv_dma_done || dma_done) && gemv_mac_started && !mac_busy && !ps0_valid && !ps1_valid && !psr_valid && !ps2_valid && ((cur_dest != DEST_GATE) || !sw_busy) && !dbg_en) begin
+                        if (DBG_DUMP && layer_idx == 5'(DBG_LAYER) &&
+                            ((cur_dest == DEST_O_RES && !dbg_done_o) || (cur_dest == DEST_DOWN_RES && !dbg_done_d))) begin
+                            // all res_buf writes drained (!ps2_valid): hand res_buf to the debug dump
+                            dbg_active <= 1'b1;
+                            dbg_ctx    <= 1'b0;
+                            dbg_ph     <= 3'd0;
+                            dbg_beat   <= 8'd0;
+                            dbg_sub    <= 2'd0;
+                            dbg_awaddr <= (cur_dest == DEST_O_RES) ? 28'h0EE0_0000 : 28'h0EE0_1000;
+                        end else case (cur_dest)
                             DEST_Q: begin
                                 cur_dest <= DEST_K;
                                 state    <= ST_GEMV_PREP;
@@ -1131,7 +1244,15 @@ module ddr3_seq_axi #(
                 end
 
                 ST_GQA_RUN: begin
-                    if (gqa_done) begin
+                    if (DBG_DUMP && layer_idx == 5'(DBG_LAYER) && gqa_done && !dbg_done_ctx && !gqa_error) begin
+                        dbg_active <= 1'b1;
+                        dbg_ctx    <= 1'b1;
+                        dbg_ph     <= 3'd0;
+                        dbg_beat   <= 8'd0;
+                        dbg_sub    <= 2'd0;
+                        dbg_awaddr <= 28'h0EE0_2000;
+                    end
+                    if ((gqa_done && (!DBG_DUMP || layer_idx != 5'(DBG_LAYER) || gqa_error)) || (DBG_DUMP && layer_idx == 5'(DBG_LAYER) && dbg_done_ctx && !dbg_active)) begin
                         norm_kind   <= GAM_BYPASS_CTX;
                         rms_bypass  <= 1'b1;
                         feed_idx    <= 10'd0;

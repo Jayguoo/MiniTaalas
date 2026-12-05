@@ -1,3 +1,4 @@
+import os
 import math
 import struct
 import sys
@@ -351,11 +352,16 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
     dut.rst_n.value = 1
     await RisingEdge(dut.clk)
 
+    debug_dump = os.environ.get("DBG_DUMP") == "1"
     tok_in = 7
     for pos in range(6):
         exp_tok, dbg = py_step(tok_in, pos)
         eff_map = {(l, dst): (m, r) for (l, dst, m, r) in dbg["eff"]}
         dut._log.info(f"Running RTL step pos={pos} tok_in={tok_in} (expected={exp_tok})...")
+        if debug_dump:
+            for base in (0, 256, 512):
+                for i in range(H // 4):
+                    dut.mem_dbg[base + i].value = 0
         await FallingEdge(dut.clk)
         dut.infer_req_token.value = tok_in
         dut.infer_req_pos.value = pos
@@ -419,6 +425,21 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
         got_cyc = int(dut.infer_resp_cycles.value)
         dut._log.info(f"pos={pos}: bit-exact match out={got_tok} (exp={exp_tok}) in {got_cyc} cycles")
         assert got_tok == exp_tok, f"Token mismatch at pos={pos}: RTL={got_tok} vs Python={exp_tok}"
+        for base, key in ((0, "res_o"), (256, "res_l"), (512, "ctx")):
+            words = [int(dut.mem_dbg[base + i].value) for i in range(H // 4)]
+            if debug_dump:
+                values = np.array([s32((word >> (32 * j)) & 0xffffffff)
+                                   for word in words for j in range(4)], dtype=np.int64)
+                np.testing.assert_array_equal(values, dbg[key][0], err_msg=f"{key} pos={pos}")
+            else:
+                assert not any(words), f"debug region written with DBG_DUMP=0: {key}"
+        for layer in range(NL):
+            for group in range(3):
+                for is_v, ref in ((0, kv_k), (1, kv_v)):
+                    base = ((layer * 3 + group) << 10) | (is_v << 9) | (pos << 3)
+                    words = [int(dut.mem_kv[base + i].value) for i in range(8)]
+                    values = [s16((word >> (16 * j)) & 0xffff) for word in words for j in range(8)]
+                    np.testing.assert_array_equal(values, ref[layer, pos, group])
         tok_in = got_tok
 
     assert int(dut.infer_resp_error.value) == 0 and int(dut.error_sticky.value) == 0, "clean run flagged error"
@@ -426,7 +447,7 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
     clean_rd = int(dut.dbg_rd_bursts.value)
     clean_wr = int(dut.dbg_wr_bursts.value)
     dut._log.info(f"clean step: {clean_rd} read bursts, {clean_wr} write bursts")
-    assert clean_wr == 2 * 3 * NL
+    assert clean_wr == 2 * 3 * NL + (432 if debug_dump else 0)
 
     async def run_step(tok, pos, limit=600_000):
         await FallingEdge(dut.clk)
@@ -452,6 +473,16 @@ async def test_ddr3_seq_axi_2layer_bitexact(dut):
             await RisingEdge(dut.clk)
         dut.rst_n.value = 1
         await RisingEdge(dut.clk)
+
+    if debug_dump:
+        # First dump follows six layer-0 KV writes; fault a debug response.
+        await reset()
+        dut.inj_wr_en.value = 1
+        dut.inj_wr_burst.value = 6
+        dut.inj_wr_resp.value = 2
+        tok, err = await run_step(7, 0)
+        assert err == 1 and tok == 0xFFFF and int(dut.error_sticky.value) == 1
+        return
 
     cases = []
     for resp in (2, 3):
