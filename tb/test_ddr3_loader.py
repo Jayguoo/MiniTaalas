@@ -144,11 +144,12 @@ def test_host_fail_closed():
 
     for response in (b"", b"\x00" * 6, b"\x5a\x01\x03\x10\x00\x01" + b"\x00" * 6):
         ser = Serial(response)
-        with patch.object(host, "open_uart", return_value=ser) as opened:
+        with patch.object(host, "open_uart", return_value=ser) as opened, patch.object(host.time, "sleep"):
             try:
                 host.open_negotiated_uart("test", 6000000)
             except (TimeoutError, RuntimeError):
-                assert ser.closed and opened.call_count == 1
+                # one retry on a timed-out PING (response == b"") opens a second connection
+                assert ser.closed and opened.call_count in (1, 2)
                 assert ser.writes <= 2
             else:
                 raise AssertionError("negotiation accepted failure")

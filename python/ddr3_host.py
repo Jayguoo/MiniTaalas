@@ -50,7 +50,15 @@ def open_negotiated_uart(port: str, target_baud: int, timeout: float = 2.0) -> s
     """Connect once; failed negotiation requires an explicit loader reset."""
     ser = open_uart(port, DEFAULT_BAUD, timeout=timeout)
     try:
-        cmd_ping(ser)
+        try:
+            cmd_ping(ser)
+        except TimeoutError:
+            # Loader may still be at a negotiated baud from a previous session; it
+            # reverts to DEFAULT_BAUD after ~2 s idle. Only a bare PING is in flight
+            # here, so one wait-and-retry on a fresh connection is safe.
+            time.sleep(2.5)
+            ser = open_uart(port, DEFAULT_BAUD, timeout=timeout)
+            cmd_ping(ser)
         if target_baud == DEFAULT_BAUD:
             return ser
         ack_baud = cmd_set_baud(ser, target_baud)
