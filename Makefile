@@ -83,6 +83,15 @@ sim-ddr3-loader:
 		VERILOG_SOURCES="$(PWD)/rtl/axi_uart_ddr3_loader.sv" \
 		EXTRA_ARGS="-Wall -GBAUD_REVERT_CLKS=4000 -GRX_DRAIN_CLKS=2000"
 
+.PHONY: sim-ddr3-loader-disabled
+sim-ddr3-loader-disabled:
+	TEST_INFERENCE_DISABLED=1 $(MAKE) TOPLEVEL=axi_uart_ddr3_loader MODULE=test_ddr3_loader \
+		TESTCASE=test_loader_gen_disabled \
+		VERILOG_SOURCES="$(PWD)/rtl/axi_uart_ddr3_loader.sv" \
+		SIM_BUILD="$(PWD)/sim_build/ddr3_loader_disabled" \
+		COCOTB_RESULTS_FILE="$(PWD)/sim_build/ddr3_loader_disabled/results.xml" \
+		EXTRA_ARGS="-Wall -GBAUD_REVERT_CLKS=4000 -GRX_DRAIN_CLKS=2000 -GINFERENCE_EN=0"
+
 sim-uart-frac:
 	$(MAKE) TOPLEVEL=uart_rx_tx MODULE=test_uart_frac \
 		VERILOG_SOURCES="$(PWD)/rtl/uart_rx_tx.sv" \

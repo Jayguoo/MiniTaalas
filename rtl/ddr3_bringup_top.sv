@@ -209,7 +209,8 @@ module ddr3_bringup_top #(
         .DEFAULT_BAUD (BAUD_RATE),
         .ADDR_WIDTH   (28),
         .DATA_WIDTH   (128),
-        .ID_WIDTH     (4)
+        .ID_WIDTH     (4),
+        .INFERENCE_EN (1'b0)
     ) u_loader (
         .clk                 (ui_clk),
         .rst_n               (rst_n),

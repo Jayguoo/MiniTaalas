@@ -27,6 +27,9 @@ ADDR_WIDTH = 28
 assert 1 << ADDR_WIDTH == DDR3_BYTES
 CMD_STEP = 0x04
 CMD_SET_BAUD = 0x05
+CMD_GEN = 0x06
+CMD_BENCH = 0x07
+CMD_GEN_LAST = 0x86
 DEFAULT_BAUD = 3_000_000
 
 
@@ -286,7 +289,80 @@ def cmd_step(ser: serial.Serial, tok_id: int, pos: int) -> tuple[int, int]:
     return out_tok, hw_cycles
 
 
-def run_generate(ser: serial.Serial, prompt: str, max_new_tokens: int, tokenizer_path: str):
+def cmd_gen(ser: serial.Serial, tok_id: int, pos: int, n: int, eos0: int = 0xFFFF, eos1: int = 0xFFFF, on_token=None):
+    """On-chip greedy loop: token/pos feed STEP #1, each argmax feeds the next. Returns [(token, cycles)]."""
+    if not 1 <= n <= 0xFFFF or not 0 <= pos < 2048:
+        raise ValueError("GEN needs 1 <= n and 0 <= pos < 2048")
+    request = struct.pack(">BBHHHHH", SYNC_REQ, CMD_GEN, tok_id, pos, n, eos0, eos1)
+    write_exact(ser, request + struct.pack(">I", zlib.crc32(request)))
+    out = []
+    while True:
+        header = read_exact(ser, 3)
+        if header == bytes((SYNC_RESP, 0xC6, 4)):
+            crc = read_exact(ser, 4)
+            if int.from_bytes(crc, "big") != zlib.crc32(header):
+                ser.close()
+                raise RuntimeError("GEN rejection CRC mismatch")
+            raise RuntimeError("GEN request CRC rejected")
+        resp = header + read_exact(ser, 9)
+        if int.from_bytes(resp[8:], "big") != zlib.crc32(resp[:2] + request[2:] + resp[2:8]):
+            ser.close()
+            raise RuntimeError("GEN response CRC mismatch")
+        if resp[0] != SYNC_RESP or resp[1] not in (CMD_GEN, CMD_GEN_LAST):
+            ser.close()
+            raise RuntimeError(f"Unexpected GEN response header: {resp.hex()}")
+        tok, cyc = struct.unpack(">HI", resp[2:8])
+        if tok == 0xFFFF:
+            if resp[1] != CMD_GEN_LAST:
+                ser.close()
+            raise RuntimeError("GEN failed: device returned error sentinel 0xffff")
+        out.append((tok, cyc))
+        expected_last = len(out) == n or tok in (eos0, eos1) or pos + len(out) == 2048
+        if (resp[1] == CMD_GEN_LAST) != expected_last:
+            ser.close()
+            raise RuntimeError("Unexpected GEN final frame")
+        if on_token:
+            try:
+                on_token(tok)
+            except BaseException as exc:
+                if not expected_last:
+                    ser.close()
+                    raise RuntimeError("GEN callback failed; loader reset required before reuse") from exc
+                raise
+        if expected_last:
+            return out
+def bench_bursts(mb: int) -> int:
+    if not 1 <= mb <= 255:
+        raise ValueError("benchmark size must be between 1 and 255 MiB")
+    return mb * 256
+
+
+def cmd_bench(ser: serial.Serial, addr: int, n_bursts: int, clk_hz: float = 81_250_000.0) -> dict:
+    """Raw DDR3 sequential read: n_bursts x 4 KiB, data discarded on-chip, cycles counted."""
+    if addr < 0 or addr & 0xFFF or not 1 <= n_bursts <= 0xFFFF or addr + n_bursts * 4096 > DDR3_BYTES:
+        raise ValueError("BENCH needs 4 KiB-aligned addr, 1..65535 bursts, inside 256 MiB")
+    request = struct.pack(">BBIH", SYNC_REQ, CMD_BENCH, addr, n_bursts)
+    write_exact(ser, request + struct.pack(">I", zlib.crc32(request)))
+    header = read_exact(ser, 3)
+    if header == bytes((SYNC_RESP, CMD_BENCH | 0x80, 4)):
+        crc = read_exact(ser, 4)
+        if int.from_bytes(crc, "big") != zlib.crc32(header):
+            ser.close()
+            raise RuntimeError("BENCH rejection CRC mismatch")
+        raise RuntimeError("BENCH request CRC rejected")
+    resp = header + read_exact(ser, 8)
+    if int.from_bytes(resp[7:], "big") != zlib.crc32(resp[:2] + request[2:] + resp[2:7]):
+        ser.close()
+        raise RuntimeError("BENCH response CRC mismatch")
+    if resp[0] != SYNC_RESP or resp[1] != CMD_BENCH:
+        ser.close()
+        raise RuntimeError(f"Unexpected BENCH response header: {resp.hex()}")
+    if resp[2]:
+        raise RuntimeError(f"BENCH failed: status={resp[2]} (2/3=AXI error, 4=invalid request)")
+    cycles = struct.unpack(">I", resp[3:7])[0]
+    nbytes = n_bursts * 4096
+    return {"bytes": nbytes, "cycles": cycles, "MB_s": nbytes / (cycles / clk_hz) / 1e6}
+def run_generate(ser: serial.Serial, prompt: str, max_new_tokens: int, tokenizer_path: str, on_chip: bool = False):
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(tokenizer_path)
@@ -313,14 +389,24 @@ def run_generate(ser: serial.Serial, prompt: str, max_new_tokens: int, tokenizer
     t_gen_start = time.perf_counter()
     eos_id = tok.token_to_id("<|im_end|>")
     eos2_id = tok.token_to_id("<|endoftext|>")
-    for step_i in range(max_new_tokens - 1):
-        if nxt in (eos_id, eos2_id):
-            break
-        pos = len(ids) + step_i
-        nxt, cyc = cmd_step(ser, nxt, pos)
-        decode_cycles += cyc
-        gen_ids.append(nxt)
-        print(tok.decode([nxt]), end="", flush=True)
+    if on_chip:
+        if max_new_tokens > 1 and nxt not in (eos_id, eos2_id):
+            frames = cmd_gen(ser, nxt, len(ids), max_new_tokens - 1,
+                             0xFFFF if eos_id is None else eos_id,
+                             0xFFFF if eos2_id is None else eos2_id,
+                             on_token=lambda t: print(tok.decode([t]), end="", flush=True))
+            for t, cyc in frames:
+                gen_ids.append(t)
+                decode_cycles += cyc
+    else:
+        for step_i in range(max_new_tokens - 1):
+            if nxt in (eos_id, eos2_id):
+                break
+            pos = len(ids) + step_i
+            nxt, cyc = cmd_step(ser, nxt, pos)
+            decode_cycles += cyc
+            gen_ids.append(nxt)
+            print(tok.decode([nxt]), end="", flush=True)
     t_gen_elapsed = time.perf_counter() - t_gen_start
     print("\n")
 
@@ -385,7 +471,16 @@ if __name__ == "__main__":
     p_gen.add_argument("--tokens", type=int, default=32)
     p_gen.add_argument("--tokenizer", default="rtl_weights/tokenizer.json")
 
+    p_gen.add_argument("--on-chip", action="store_true", help="GEN: token loop on FPGA, no per-token UART round trip")
+    p_rd = sub.add_parser("bench-ddr3")
+    p_rd.add_argument("--mb", type=int, default=64)
+    p_rd.add_argument("--addr", type=lambda s: int(s, 0), default=0)
     args = parser.parse_args()
+    if args.cmd == "bench-ddr3":
+        try:
+            bursts = bench_bursts(args.mb)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.cmd == "bench-baud":
         run_bench_baud(args.port, args.kb)
     else:
@@ -400,6 +495,10 @@ if __name__ == "__main__":
             elif args.cmd == "upload":
                 run_upload(ser, args.file, args.addr, args.verify, chunk_kb=args.chunk_kb)
             elif args.cmd == "generate":
-                run_generate(ser, args.prompt, args.tokens, args.tokenizer)
+                run_generate(ser, args.prompt, args.tokens, args.tokenizer, args.on_chip)
+            elif args.cmd == "bench-ddr3":
+                for _ in range(2):
+                    r = cmd_bench(ser, args.addr, bursts)
+                print(f"DDR3 seq read: {r['bytes'] >> 20} MiB in {r['cycles']:,} cycles = {r['MB_s']:.1f} MB/s (ui_clk 81.25 MHz, 16 B/beat peak 1300 MB/s)")
         finally:
             ser.close()

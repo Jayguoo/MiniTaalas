@@ -14,6 +14,18 @@
 // used after that CRC matches; otherwise no AXI traffic is issued, a write
 // payload is drained until RX is idle, and 5A, cmd|0x80, 04, CRC32 is returned.
 //     0x04 CMD_STEP : Triggers downstream LLM inference (token_id, pos) & returns
+// GEN/BENCH requests append big-endian CRC32 over sync, command and fields.
+// Responses append CRC32 over response header, request fields, and response payload.
+// Bad request CRC returns
+// 5A C6/87 04 CRC32 with no inference or AXI transaction.
+//     0x06 CMD_GEN  : A5 06 token16 pos16 n16 eos0_16 eos1_16 (big endian). Runs up to
+//                     n greedy steps on-chip, feeding each argmax back as the next STEP
+//                     input (pos+1). One 8-byte frame per token: 5A 06|86 tok16 cycles32,
+//                     second byte 86 marks the last frame. Stops after n tokens, token ==
+//                     eos0/eos1, pos 2047 stepped, or error (tok 0xFFFF; n == 0 rejected).
+//     0x07 CMD_BENCH: (BENCH_EN) A5 07 addr32 nbursts16 -> reads nbursts x 4 KiB (256-beat
+//                     INCR bursts, pipelined ARs, data discarded). addr 4 KiB aligned.
+//                     Reply 5A 07 status cycles32 (status 0 ok, 2/3 RRESP, 4 invalid).
 // ============================================================================
 
 `timescale 1ns / 1ps
@@ -25,6 +37,8 @@ module axi_uart_ddr3_loader #(
     parameter int ADDR_WIDTH       = 28,
     parameter int DATA_WIDTH       = 128,
     parameter int ID_WIDTH         = 4,
+    parameter bit BENCH_EN         = 1'b1,
+    parameter bit INFERENCE_EN     = 1'b1,
     parameter int RX_DRAIN_CLKS    = CLK_FREQ / 100 // idle time that ends a rejected write payload
 ) (
     input  logic                    clk,
@@ -113,6 +127,8 @@ module axi_uart_ddr3_loader #(
     localparam logic [7:0] CMD_READ_V3  = 8'h23;
     localparam logic [7:0] CMD_STEP     = 8'h04;
     localparam logic [7:0] CMD_SET_BAUD = 8'h05;
+    localparam logic [7:0] CMD_GEN      = 8'h06;
+    localparam logic [7:0] CMD_BENCH    = 8'h07;
     localparam int         RX_TIMEOUT_CLKS = CLK_FREQ; // 1.0 s framing watchdog
 
     // Addresses are carried as 28 bits (256 MiB) in the header and cur_addr math.
@@ -120,7 +136,7 @@ module axi_uart_ddr3_loader #(
         $error("axi_uart_ddr3_loader requires ADDR_WIDTH == 28, got %0d", ADDR_WIDTH);
     end
 
-    typedef enum logic [3:0] {
+    typedef enum logic [4:0] {
         ST_WAIT_SYNC,
         ST_GET_CMD,
         ST_GET_HDR,
@@ -134,7 +150,11 @@ module axi_uart_ddr3_loader #(
         ST_INFER_WAIT,
         ST_TX_RESP,
         ST_BAUD_GUARD,
-        ST_DRAIN
+        ST_DRAIN,
+        ST_GEN_ISSUE,
+        ST_BENCH,
+        ST_TX_CRC_INIT,
+        ST_TX_CRC
     } state_t;
 
     state_t state;
@@ -142,7 +162,7 @@ module axi_uart_ddr3_loader #(
     logic [7:0]            cmd_reg;
     logic [3:0]            hdr_idx;
     /* verilator lint_off UNUSEDSIGNAL */
-    logic [7:0]            hdr_buf [0:9];
+    logic [7:0]            hdr_buf [0:13];
     logic [31:0]           hdr_crc;
     logic [31:0]           drain_cnt;
     /* verilator lint_on UNUSEDSIGNAL */
@@ -157,14 +177,23 @@ module axi_uart_ddr3_loader #(
     logic                  aw_done;
     logic                  w_done;
     logic                  tx_hdr_idx;
-    logic [2:0]            resp_idx;
-    logic [2:0]            resp_len_m1;
-    logic [7:0]            resp_buf [0:7];
+    logic [3:0]            resp_idx;
+    logic [3:0]            resp_len_m1;
+    logic [7:0]            resp_buf [0:11];
+    logic [31:0]           response_crc;
+    logic [3:0]            response_crc_idx;
+    logic                  response_crc_header;
     logic [31:0]           wdt_cnt;
     logic [27:0]           pending_baud;
     logic                  baud_switch_pending;
     logic [7:0]            baud_guard_cnt;
     logic [31:0]           baud_idle_cnt;
+    logic                  gen_active, gen_more;
+    logic [15:0]           gen_rem, gen_pos, gen_tok, gen_eos0, gen_eos1;
+    logic [15:0]           bench_ar_rem;
+    logic [23:0]           bench_r_rem;
+    logic [31:0]           bench_cycles;
+    logic [1:0]            bench_err;
 
     // 32-byte RX FIFO so DDR3 refresh/write latency never drops UART bytes
     (* ram_style = "distributed" *) logic [7:0] rx_fifo [0:31];
@@ -196,7 +225,7 @@ module axi_uart_ddr3_loader #(
     assign busy = (state == ST_WR_DATA) || (state == ST_WR_AXI_ISSUE) ||
                   (state == ST_WR_AXI_BWAIT) || (state == ST_RD_TX_HDR) ||
                   (state == ST_RD_AXI_AR) || (state == ST_RD_AXI_R) ||
-                  (state == ST_RD_TX_BEAT);
+                  (state == ST_RD_TX_BEAT) || (state == ST_BENCH);
 
     // Static AXI4 properties: 128-bit single-beat (16 B), INCR, normal cacheable
     assign m_axi_awid    = '0;
@@ -214,7 +243,7 @@ module axi_uart_ddr3_loader #(
 
     assign m_axi_arid    = '0;
     assign m_axi_araddr  = {cur_addr[ADDR_WIDTH-1:4], 4'd0};
-    assign m_axi_arlen   = 8'd0;
+    assign m_axi_arlen   = (state == ST_BENCH) ? 8'd255 : 8'd0;
     assign m_axi_arsize  = 3'b100;
     assign m_axi_arburst = 2'b01;
     assign m_axi_arlock  = 1'b0;
@@ -271,6 +300,17 @@ module axi_uart_ddr3_loader #(
             infer_req_valid     <= 1'b0;
             infer_req_token     <= '0;
             infer_req_pos       <= '0;
+            gen_active          <= 1'b0;
+            gen_more            <= 1'b0;
+            gen_rem             <= '0;
+            gen_pos             <= '0;
+            gen_tok             <= '0;
+            gen_eos0            <= '0;
+            gen_eos1            <= '0;
+            bench_ar_rem        <= '0;
+            bench_r_rem         <= '0;
+            bench_cycles        <= '0;
+            bench_err           <= '0;
             m_axi_awvalid       <= 1'b0;
             m_axi_wvalid        <= 1'b0;
             m_axi_bready        <= 1'b0;
@@ -346,13 +386,16 @@ module axi_uart_ddr3_loader #(
                                 resp_buf[3] <= 8'h10;
                                 resp_buf[4] <= 8'h00;
                                 resp_buf[5] <= 8'h01;
-                                resp_idx    <= 3'd0;
-                                resp_len_m1 <= 3'd5;
+                                resp_idx    <= 4'd0;
+                                resp_len_m1 <= 4'd5;
                                 state       <= ST_TX_RESP;
                             end
                             CMD_WRITE, CMD_READ, CMD_WRITE_V2, CMD_READ_V2, CMD_WRITE_V3, CMD_READ_V3,
-                            CMD_STEP, CMD_SET_BAUD: begin
+                            CMD_STEP, CMD_SET_BAUD, CMD_GEN: begin
                                 state <= ST_GET_HDR;
+                            end
+                            CMD_BENCH: begin
+                                state <= BENCH_EN ? ST_GET_HDR : ST_WAIT_SYNC;
                             end
                             default: state <= ST_WAIT_SYNC;
                         endcase
@@ -362,14 +405,95 @@ module axi_uart_ddr3_loader #(
                 ST_GET_HDR: begin
                     if (fifo_valid) begin
                         hdr_buf[hdr_idx] <= fifo_data;
-                        if (is_v3 && hdr_idx < 4'd6) begin
+                        if ((is_v3 && hdr_idx < 4'd6) || (cmd_reg == CMD_GEN && hdr_idx < 4'd10) ||
+                            (cmd_reg == CMD_BENCH && hdr_idx < 4'd6)) begin
                             hdr_crc <= crc32_next_byte(hdr_crc, fifo_data);
                         end
                         if (cmd_reg == CMD_STEP && hdr_idx == 4'd3) begin
-                            infer_req_valid <= 1'b1;
-                            infer_req_token <= {hdr_buf[0], hdr_buf[1]};
-                            infer_req_pos   <= {hdr_buf[2], fifo_data};
-                            state           <= ST_INFER_WAIT;
+                            if (INFERENCE_EN) begin
+                                infer_req_valid <= 1'b1;
+                                infer_req_token <= {hdr_buf[0], hdr_buf[1]};
+                                infer_req_pos   <= {hdr_buf[2], fifo_data};
+                                state           <= ST_INFER_WAIT;
+                            end else begin
+                                resp_buf[0] <= SYNC_RESP;
+                                resp_buf[1] <= CMD_STEP;
+                                resp_buf[2] <= 8'hFF;
+                                resp_buf[3] <= 8'hFF;
+                                resp_buf[4] <= 8'h00;
+                                resp_buf[5] <= 8'h00;
+                                resp_buf[6] <= 8'h00;
+                                resp_buf[7] <= 8'h00;
+                                resp_idx    <= 4'd0;
+                                resp_len_m1 <= 4'd7;
+                                state       <= ST_TX_RESP;
+                            end
+                        end else if (cmd_reg == CMD_GEN && hdr_idx == 4'd13) begin
+                            if ({hdr_buf[10], hdr_buf[11], hdr_buf[12], fifo_data} != ~hdr_crc) begin
+                                resp_buf[0] <= SYNC_RESP;
+                                resp_buf[1] <= 8'hC6;
+                                resp_buf[2] <= 8'h04;
+                                resp_idx <= 0;
+                                resp_len_m1 <= 2;
+                                state <= ST_TX_CRC_INIT;
+                            end else if (!INFERENCE_EN || {hdr_buf[4], hdr_buf[5]} == 16'd0) begin
+                                resp_buf[0] <= SYNC_RESP;
+                                resp_buf[1] <= 8'h86;
+                                resp_buf[2] <= 8'hFF;
+                                resp_buf[3] <= 8'hFF;
+                                resp_buf[4] <= 8'h00;
+                                resp_buf[5] <= 8'h00;
+                                resp_buf[6] <= 8'h00;
+                                resp_buf[7] <= 8'h00;
+                                resp_idx    <= 4'd0;
+                                resp_len_m1 <= 4'd7;
+                                state       <= ST_TX_CRC_INIT;
+                            end else begin
+                                gen_active      <= 1'b1;
+                                gen_rem         <= {hdr_buf[4], hdr_buf[5]};
+                                gen_pos         <= {hdr_buf[2], hdr_buf[3]};
+                                gen_eos0        <= {hdr_buf[6], hdr_buf[7]};
+                                gen_eos1        <= {hdr_buf[8], hdr_buf[9]};
+                                infer_req_valid <= 1'b1;
+                                infer_req_token <= {hdr_buf[0], hdr_buf[1]};
+                                infer_req_pos   <= {hdr_buf[2], hdr_buf[3]};
+                                state           <= ST_INFER_WAIT;
+                            end
+                        end else if (cmd_reg == CMD_BENCH && hdr_idx == 4'd9) begin
+                            logic [32:0] bench_end;
+                            logic        bench_bad;
+                            bench_end = {1'b0, hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]} +
+                                        {5'd0, hdr_buf[4], hdr_buf[5], 12'd0};
+                            bench_bad = hdr_buf[3] != 8'd0 || hdr_buf[2][3:0] != 4'd0 ||
+                                        ({hdr_buf[4], hdr_buf[5]} == 16'd0) || bench_end > 33'h01000_0000;
+                            cur_addr     <= {hdr_buf[0][3:0], hdr_buf[1], hdr_buf[2], hdr_buf[3]};
+                            bench_ar_rem <= {hdr_buf[4], hdr_buf[5]};
+                            bench_r_rem  <= {hdr_buf[4], hdr_buf[5], 8'd0};
+                            bench_cycles <= '0;
+                            bench_err    <= 2'b00;
+                            if ({hdr_buf[6], hdr_buf[7], hdr_buf[8], fifo_data} != ~hdr_crc) begin
+                                resp_buf[0] <= SYNC_RESP;
+                                resp_buf[1] <= 8'h87;
+                                resp_buf[2] <= 8'h04;
+                                resp_idx <= 0;
+                                resp_len_m1 <= 2;
+                                state <= ST_TX_CRC_INIT;
+                            end else if (bench_bad) begin
+                                resp_buf[0] <= SYNC_RESP;
+                                resp_buf[1] <= CMD_BENCH;
+                                resp_buf[2] <= 8'h04;
+                                resp_buf[3] <= 8'h00;
+                                resp_buf[4] <= 8'h00;
+                                resp_buf[5] <= 8'h00;
+                                resp_buf[6] <= 8'h00;
+                                resp_idx    <= 4'd0;
+                                resp_len_m1 <= 4'd6;
+                                state       <= ST_TX_CRC_INIT;
+                            end else begin
+                                m_axi_arvalid <= 1'b1;
+                                m_axi_rready  <= 1'b1;
+                                state         <= ST_BENCH;
+                            end
                         end else if (cmd_reg == CMD_SET_BAUD && hdr_idx == 4'd3) begin
                             logic [31:0] req_baud;
                             logic [27:0] clamped_baud;
@@ -389,8 +513,8 @@ module axi_uart_ddr3_loader #(
                             resp_buf[3]         <= clamped_baud[23:16];
                             resp_buf[4]         <= clamped_baud[15:8];
                             resp_buf[5]         <= clamped_baud[7:0];
-                            resp_idx            <= 3'd0;
-                            resp_len_m1         <= 3'd5;
+                            resp_idx            <= 4'd0;
+                            resp_len_m1         <= 4'd5;
                             state               <= ST_TX_RESP;
                         end else if (is_mem && hdr_idx == (is_v3 ? 4'd9 : 4'd5)) begin
                             logic [32:0] request_end;
@@ -430,8 +554,8 @@ module axi_uart_ddr3_loader #(
                                 resp_buf[4] <= rej_crc[23:16];
                                 resp_buf[5] <= rej_crc[15:8];
                                 resp_buf[6] <= rej_crc[7:0];
-                                resp_idx    <= 3'd0;
-                                resp_len_m1 <= 3'd6;
+                                resp_idx    <= 4'd0;
+                                resp_len_m1 <= 4'd6;
                                 invalid_request <= 1'b1;
                                 drain_cnt   <= '0;
                                 state       <= (cmd_reg == CMD_WRITE_V3) ? ST_DRAIN : ST_TX_RESP;
@@ -516,8 +640,8 @@ module axi_uart_ddr3_loader #(
                                 resp_buf[4] <= final_crc[23:16];
                                 resp_buf[5] <= final_crc[15:8];
                                 resp_buf[6] <= final_crc[7:0];
-                                resp_idx <= 3'd0;
-                                resp_len_m1 <= 3'd6;
+                                resp_idx <= 4'd0;
+                                resp_len_m1 <= 4'd6;
                                 state <= ST_TX_RESP;
                             end else begin
                             resp_buf[0] <= SYNC_RESP;
@@ -527,8 +651,8 @@ module axi_uart_ddr3_loader #(
                             resp_buf[3] <= final_crc[23:16];
                             resp_buf[4] <= final_crc[15:8];
                             resp_buf[5] <= final_crc[7:0];
-                            resp_idx    <= 3'd0;
-                            resp_len_m1 <= 3'd5;
+                            resp_idx    <= 4'd0;
+                            resp_len_m1 <= 4'd5;
                             state       <= ST_TX_RESP;
                             end
                         end else begin
@@ -600,15 +724,15 @@ module axi_uart_ddr3_loader #(
                                     resp_buf[2] <= final_crc[23:16];
                                     resp_buf[3] <= final_crc[15:8];
                                     resp_buf[4] <= final_crc[7:0];
-                                    resp_len_m1 <= 3'd4;
+                                    resp_len_m1 <= 4'd4;
                                 end else begin
                                 resp_buf[0] <= final_crc[31:24];
                                 resp_buf[1] <= final_crc[23:16];
                                 resp_buf[2] <= final_crc[15:8];
                                 resp_buf[3] <= final_crc[7:0];
-                                resp_len_m1 <= 3'd3;
+                                resp_len_m1 <= 4'd3;
                                 end
-                                resp_idx    <= 3'd0;
+                                resp_idx    <= 4'd0;
                                 state       <= ST_TX_RESP;
                             end else begin
                                 beat_rem      <= beat_rem - 16'd1;
@@ -629,17 +753,67 @@ module axi_uart_ddr3_loader #(
 
                 ST_INFER_WAIT: begin
                     if (infer_resp_valid) begin
+                        logic gen_last;
+                        gen_last = (infer_resp_token == 16'hFFFF) || (infer_resp_token == gen_eos0) ||
+                                   (infer_resp_token == gen_eos1) || (gen_rem == 16'd1) ||
+                                   (gen_pos == 16'd2047);
+                        gen_more   <= gen_active && !gen_last;
+                        gen_active <= gen_active && !gen_last;
+                        gen_tok    <= infer_resp_token;
+                        gen_pos    <= gen_pos + 16'd1;
+                        gen_rem    <= gen_rem - 16'd1;
                         resp_buf[0] <= SYNC_RESP;
-                        resp_buf[1] <= CMD_STEP;
+                        resp_buf[1] <= !gen_active ? CMD_STEP : (gen_last ? 8'h86 : CMD_GEN);
                         resp_buf[2] <= infer_resp_token[15:8];
                         resp_buf[3] <= infer_resp_token[7:0];
                         resp_buf[4] <= infer_resp_cycles[31:24];
                         resp_buf[5] <= infer_resp_cycles[23:16];
                         resp_buf[6] <= infer_resp_cycles[15:8];
                         resp_buf[7] <= infer_resp_cycles[7:0];
-                        resp_idx    <= 3'd0;
-                        resp_len_m1 <= 3'd7;
-                        state       <= ST_TX_RESP;
+                        resp_idx    <= 4'd0;
+                        resp_len_m1 <= 4'd7;
+                        state       <= gen_active ? ST_TX_CRC_INIT : ST_TX_RESP;
+                    end
+                end
+
+                ST_GEN_ISSUE: begin
+                    infer_req_valid <= 1'b1;
+                    infer_req_token <= gen_tok;
+                    infer_req_pos   <= gen_pos;
+                    state           <= ST_INFER_WAIT;
+                end
+
+                // Pipelined 256-beat read bursts; data discarded, cycles counted.
+                ST_BENCH: begin
+                    logic [1:0]  err_n;
+                    logic [31:0] cyc_n;
+                    cyc_n = bench_cycles + 32'd1;
+                    bench_cycles <= cyc_n;
+                    err_n = bench_err;
+                    if (m_axi_arvalid && m_axi_arready) begin
+                        cur_addr      <= cur_addr + 28'd4096;
+                        bench_ar_rem  <= bench_ar_rem - 16'd1;
+                        m_axi_arvalid <= (bench_ar_rem != 16'd1);
+                    end
+                    if (m_axi_rvalid && m_axi_rready) begin
+                        bench_r_rem <= bench_r_rem - 24'd1;
+                        if (m_axi_rresp[1] && bench_err == 2'b00) begin
+                            err_n = m_axi_rresp;
+                        end
+                        bench_err <= err_n;
+                        if (bench_r_rem == 24'd1) begin
+                            m_axi_rready <= 1'b0;
+                            resp_buf[0]  <= SYNC_RESP;
+                            resp_buf[1]  <= CMD_BENCH;
+                            resp_buf[2]  <= {6'd0, err_n};
+                            resp_buf[3]  <= cyc_n[31:24];
+                            resp_buf[4]  <= cyc_n[23:16];
+                            resp_buf[5]  <= cyc_n[15:8];
+                            resp_buf[6]  <= cyc_n[7:0];
+                            resp_idx     <= 4'd0;
+                            resp_len_m1  <= 4'd6;
+                            state        <= ST_TX_CRC_INIT;
+                        end
                     end
                 end
 
@@ -654,6 +828,41 @@ module axi_uart_ddr3_loader #(
                     end
                 end
 
+                ST_TX_CRC_INIT: begin
+                    response_crc        <= 32'hFFFF_FFFF;
+                    response_crc_idx    <= 4'd0;
+                    response_crc_header <= 1'b0;
+                    state               <= ST_TX_CRC;
+                end
+
+                ST_TX_CRC: begin
+                    logic [31:0] next_crc;
+                    next_crc = crc32_next_byte(response_crc,
+                                               response_crc_header ? hdr_buf[response_crc_idx] :
+                                                                     resp_buf[response_crc_idx]);
+                    response_crc <= next_crc;
+                    if (response_crc_header) begin
+                        if (response_crc_idx == ((cmd_reg == CMD_GEN) ? 4'd9 : 4'd5)) begin
+                            response_crc_header <= 1'b0;
+                            response_crc_idx <= 4'd2;
+                        end else begin
+                            response_crc_idx <= response_crc_idx + 4'd1;
+                        end
+                    end else if (response_crc_idx == resp_len_m1) begin
+                        resp_buf[resp_len_m1 + 1] <= ~next_crc[31:24];
+                        resp_buf[resp_len_m1 + 2] <= ~next_crc[23:16];
+                        resp_buf[resp_len_m1 + 3] <= ~next_crc[15:8];
+                        resp_buf[resp_len_m1 + 4] <= ~next_crc[7:0];
+                        resp_len_m1 <= resp_len_m1 + 4;
+                        state <= ST_TX_RESP;
+                    end else if (response_crc_idx == 4'd1 && resp_len_m1 != 4'd2) begin
+                        response_crc_header <= 1'b1;
+                        response_crc_idx <= 4'd0;
+                    end else begin
+                        response_crc_idx <= response_crc_idx + 4'd1;
+                    end
+                end
+
                 ST_TX_RESP: begin
                     if (!tx_valid || tx_ready) begin
                         tx_valid <= 1'b1;
@@ -664,10 +873,10 @@ module axi_uart_ddr3_loader #(
                                 baud_guard_cnt      <= 8'd0;
                                 state               <= ST_BAUD_GUARD;
                             end else begin
-                                state <= ST_WAIT_SYNC;
+                                state <= gen_more ? ST_GEN_ISSUE : ST_WAIT_SYNC;
                             end
                         end else begin
-                            resp_idx <= resp_idx + 3'd1;
+                            resp_idx <= resp_idx + 4'd1;
                         end
                     end
                 end
