@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import random
 import struct
@@ -560,3 +561,179 @@ async def test_loader_v3_header_crc(dut):
 async def _wait_cycles(dut, n):
     for _ in range(n):
         await RisingEdge(dut.clk)
+
+
+def model_step(tok, pos):
+    """Deterministic stand-in for ddr3_seq_axi: error sentinel for tok 999 or pos >= 2048."""
+    if tok == 999 or pos >= 2048:
+        return 0xFFFF, 0
+    return (tok * 7 + pos + 3) % 1000, 1000 + pos
+
+
+async def _infer_model(dut, log):
+    while True:
+        await RisingEdge(dut.clk)
+        if int(dut.infer_req_valid.value):
+            tok, pos = int(dut.infer_req_token.value), int(dut.infer_req_pos.value)
+            log.append((tok, pos))
+            for _ in range(3 + (tok % 5)):
+                await RisingEdge(dut.clk)
+            out, cyc = model_step(tok, pos)
+            await FallingEdge(dut.clk)
+            dut.infer_resp_valid.value = 1
+            dut.infer_resp_token.value = out
+            dut.infer_resp_cycles.value = cyc
+            await RisingEdge(dut.clk)
+            await FallingEdge(dut.clk)
+            dut.infer_resp_valid.value = 0
+
+
+async def _init(dut):
+    cocotb.start_soon(Clock(dut.clk, 12, unit="ns").start())
+    mem = SparseAxi4Memory()
+    cocotb.start_soon(axi4_slave_worker(dut, mem, backpressure=True))
+    dut.rst_n.value = 0
+    dut.init_calib_complete.value = 1
+    dut.mmcm_locked.value = 1
+    dut.rx_valid.value = 0
+    dut.rx_data.value = 0
+    dut.tx_ready.value = 0
+    dut.infer_resp_valid.value = 0
+    dut.infer_resp_token.value = 0
+    dut.infer_resp_cycles.value = 0
+    for _ in range(5):
+        await RisingEdge(dut.clk)
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+    return mem
+
+
+async def _gen(dut, tok, pos, n, eos0=0xFFFF, eos1=0xFFFF):
+    """Send CMD_GEN, collect frames until the 0x86 last-frame marker."""
+    req = struct.pack(">BBHHHHH", 0xA5, 0x06, tok, pos, n, eos0, eos1)
+    await send_timeout(dut, req + struct.pack(">I", zlib.crc32(req)), gap=2)
+    frames = []
+    while True:
+        f = await recv_timeout(dut, 12, ns=20_000_000)
+        assert int.from_bytes(f[8:], "big") == zlib.crc32(f[:2] + req[2:] + f[2:8])
+        assert f[0] == 0x5A and f[1] in (0x06, 0x86), f.hex()
+        t, c = struct.unpack(">HI", f[2:8])
+        frames.append((t, c))
+        if f[1] == 0x86:
+            return frames
+
+
+async def _steps(dut, tok, pos, n):
+    """Reference: host-driven STEP loop (existing path) with the same stop rules minus eos."""
+    out = []
+    for i in range(n):
+        await send_timeout(dut, struct.pack(">BBHH", 0xA5, 0x04, tok, pos + i), gap=2)
+        f = await recv_timeout(dut, 8, ns=20_000_000)
+        assert f[:2] == b"\x5a\x04"
+        tok, c = struct.unpack(">HI", f[2:8])
+        out.append((tok, c))
+        if tok == 0xFFFF:
+            break
+    return out
+
+
+@cocotb.test(skip=os.getenv("TEST_INFERENCE_DISABLED") != "1")
+async def test_loader_gen_disabled(dut):
+    await _init(dut)
+    log = []
+    cocotb.start_soon(_infer_model(dut, log))
+    assert await _gen(dut, 5, 10, 1) == [(0xFFFF, 0)]
+    assert not log
+    assert await _steps(dut, 5, 10, 1) == [(0xFFFF, 0)]
+    assert not log
+    await send_timeout(dut, bytes([0xA5, 0x01]))
+    assert (await recv_timeout(dut, 6))[:2] == b"\x5a\x01"
+
+
+@cocotb.test()
+async def test_loader_gen_matches_step(dut):
+    """GEN n frames are bit-identical to n host-driven STEPs; stop rules and error handling."""
+    await _init(dut)
+    log = []
+    cocotb.start_soon(_infer_model(dut, log))
+
+    ref = await _steps(dut, 5, 10, 6)
+    log.clear()
+    got = await _gen(dut, 5, 10, 6)
+    assert got == ref, (got, ref)
+    assert log == [(5, 10)] + [(t, 11 + i) for i, (t, _) in enumerate(ref[:-1])], log
+
+    # n == 1 behaves like one STEP
+    assert await _gen(dut, 5, 10, 1) == ref[:1]
+
+    # EOS stop: token emitted, then stop (eos in slot 1 as well)
+    got = await _gen(dut, 5, 10, 6, eos0=0xFFFF, eos1=ref[2][0])
+    assert got == ref[:3], got
+    got = await _gen(dut, 5, 10, 6, eos0=ref[1][0], eos1=0xFFFF)
+    assert got == ref[:2], got
+
+    # pos limit: last step at pos 2047, no step beyond
+    log.clear()
+    got = await _gen(dut, 5, 2045, 10)
+    assert len(got) == 3 and [p for _, p in log] == [2045, 2046, 2047], log
+
+    # error from the step path: sentinel frame, chain stops, no further request
+    log.clear()
+    got = await _gen(dut, 999, 3, 4)
+    assert got == [(0xFFFF, 0)], got
+    assert log[-1] == (999, 3)
+    # start position out of range -> error sentinel from the step unit
+    assert await _gen(dut, 5, 2048, 4) == [(0xFFFF, 0)]
+    # n == 0 rejected without any inference request
+    log.clear()
+    assert await _gen(dut, 5, 10, 0) == [(0xFFFF, 0)] and not log
+
+    req = struct.pack(">BBHHHHH", 0xA5, 0x06, 5, 10, 1, 0xFFFF, 0xFFFF)
+    log.clear()
+    await send_timeout(dut, req + struct.pack(">I", zlib.crc32(req) ^ 1), gap=2)
+    rejected = await recv_timeout(dut, 7)
+    assert rejected[:3] == b"\x5a\xc6\x04"
+    assert int.from_bytes(rejected[3:], "big") == zlib.crc32(rejected[:3])
+    assert not log
+
+    # STEP still works after GEN (state clean) and PING alive
+    assert await _steps(dut, 5, 10, 2) == ref[:2]
+    await send_timeout(dut, bytes([0xA5, 0x01]))
+    assert (await recv_timeout(dut, 6))[:2] == b"\x5a\x01"
+
+
+@cocotb.test()
+async def test_loader_bench_reads(dut):
+    """CMD_BENCH: N x 4 KiB read bursts, cycle counter, error status, invalid request."""
+    mem = await _init(dut)
+
+    async def bench(addr, n):
+        req = struct.pack(">BBIH", 0xA5, 0x07, addr, n)
+        await send_timeout(dut, req + struct.pack(">I", zlib.crc32(req)), gap=2)
+        r = await recv_timeout(dut, 11, ns=20_000_000)
+        assert int.from_bytes(r[7:], "big") == zlib.crc32(r[:2] + req[2:] + r[2:7])
+        assert r[:2] == b"\x5a\x07"
+        return r[2], int.from_bytes(r[3:7], "big")
+
+    txn = mem.transactions
+    req = struct.pack(">BBIH", 0xA5, 0x07, 0x100000, 1)
+    await send_timeout(dut, req + struct.pack(">I", zlib.crc32(req) ^ 1), gap=2)
+    rejected = await recv_timeout(dut, 7)
+    assert rejected[:3] == b"\x5a\x87\x04"
+    assert int.from_bytes(rejected[3:], "big") == zlib.crc32(rejected[:3])
+    assert mem.transactions == txn
+    st, cyc = await bench(0x100000, 3)
+    assert st == 0 and mem.transactions - txn == 3
+    assert cyc >= 3 * 256, cyc
+    st, cyc1 = await bench(0x100000, 1)
+    assert st == 0 and 256 <= cyc1 < cyc
+
+    mem.read_errors[0x100000 + 4096 + 16 * 5] = 2
+    assert (await bench(0x100000, 2))[0] == 2
+    mem.read_errors.clear()
+
+    txn = mem.transactions
+    for addr, n in ((0x100010, 1), (0x100000, 0), (0x0FFFF000, 2), (0x1000_0000, 1)):
+        assert (await bench(addr, n))[0] == 4, (hex(addr), n)
+    assert mem.transactions == txn
+    assert (await bench(0x0FFFF000, 1))[0] == 0
