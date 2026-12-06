@@ -1,6 +1,10 @@
 # MiniTaalas
 
-**SmolLM2-135M-Instruct** running on a **Digilent Arty A7-100T** (`XC7A100TCSG324-1`) FPGA. The weights stream from the board's DDR3L through a hand-written SystemVerilog transformer core: no soft CPU, no HLS.
+## No GPU. No CPU inference. 135 million parameters.
+
+MiniTaalas runs **SmolLM2-135M-Instruct** on a **Digilent Arty A7-100T** FPGA using a transformer datapath written in SystemVerilog. The FPGA streams quantized weights from external DDR3L; the weights are loaded, not hardwired into the chip. A host sends prompts and receives tokens over UART, but does not perform model inference.
+
+On the board, the custom datapath produced **14.12 hardware tokens/s** and **14.04 tokens/s end-to-end decode** with on-chip generation. General-purpose processors can run this model too; this project demonstrates a different approach on modest FPGA hardware.
 
 ```text
 $ python python/ddr3_host.py --port COM4 generate --prompt "The capital of France is" --tokens 16
@@ -8,7 +12,7 @@ $ python python/ddr3_host.py --port COM4 generate --prompt "The capital of Franc
 Decode (15 steps): HW = 14.15 tok/s   (ui_clk = 81.25 MHz, COM4 @ 12 Mbaud)
 ```
 
-The tested board output matched the Python integer reference token for token. This is not a general correctness guarantee; legacy `sim-e2e` remains unresolved (see Verification). GEN and DDR3 BENCH support are merged; use `generate --on-chip` and `bench-ddr3` to exercise them.
+The tested board output matched the Python integer reference token for token, but the model can still produce false statements: Paris is not the world's largest metropolitan area. This is not a general correctness guarantee; legacy `sim-e2e` remains unresolved (see Verification). GEN and DDR3 BENCH support are merged; use `generate --on-chip` and `bench-ddr3` to exercise them.
 
 ---
 
@@ -26,12 +30,28 @@ Datapath: RMSNorm, RoPE, GQA attention with the KV cache in DDR3L, SwiGLU, Q4/Q8
 
 ## Hardware
 
+### Digilent Arty A7-100T
+
+| Board component | Specification |
+| :--- | :--- |
+| FPGA | AMD/Xilinx Artix-7 `XC7A100TCSG324-1` |
+| Logic | 63,400 LUTs and 126,800 registers |
+| DSP | 240 DSP48E1 slices |
+| Block RAM | 135 tiles, approximately 607.5 KiB |
+| External memory | 256 MiB DDR3L, 16-bit bus |
+| Oscillator | 100 MHz |
+| Host connection | USB-UART; MiniTaalas negotiates 12 Mbaud |
+
+### MiniTaalas build and measurements
+
 | Item | Value |
 | :--- | :--- |
-| DDR3L | MIG 7-series, 16-bit bus, 650 MT/s (325 MHz), 4:1, `ui_clk` 81.25 MHz, 128-bit AXI4 |
-| Host link | 12 Mbaud UART (fractional baud negotiation, CRC32-verified upload) |
-| Utilisation | about 50% LUT, 61 of 240 DSP48E1, 14.5 of 135 BRAM tiles |
-| Timing | GEN/BENCH build post-route WNS +0.040 ns at 81.25 MHz; timing margin is thin |
+| DDR3 interface | 650 MT/s, 4:1 MIG, `ui_clk` 81.25 MHz, 128-bit AXI4 |
+| Resource use | about 50% LUT, 61 of 240 DSP48E1, 14.5 of 135 BRAM tiles |
+| Sequential DDR3 read | 1,202.1 MB/s measured; 1,300 MB/s interface peak |
+| Timing | GEN/BENCH build post-route WNS +0.040 ns at 81.25 MHz; margin is thin |
+
+Resource use comes from a Vivado build report; bandwidth and throughput come from board tests.
 
 ### Performance
 
